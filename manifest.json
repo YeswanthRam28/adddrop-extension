@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "VTOP Add/Drop Auto-Repick Controller",
+  "version": "2.0.0",
+  "description": "Scan any student's VTOP Add/Drop table, drop & re-pick or modify-swap courses, export seat availability .txt files, and watch for target faculty seats.",
+  "permissions": ["tabs", "downloads"],
+  "host_permissions": [
+    "https://vtopregcc.vit.ac.in/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "VTOP Add/Drop Controller",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://vtopregcc.vit.ac.in/AddDrop/*"],
+      "js": ["bridge.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://vtopregcc.vit.ac.in/AddDrop/*"],
+      "js": ["runner.js"],
+      "css": ["styles.css"],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    }
+  ]
+}

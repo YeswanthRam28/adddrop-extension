@@ -1,0 +1,27 @@
+# OS & Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs & temporary files
+*.log
+*.tmp
+npm-debug.log*
+
+# Dependencies (not required to run extension)
+node_modules/
+
+# Packaged extension artifacts & private keys
+*.zip
+*.crx
+*.pem
+
+# Exported seat reports or saved VTOP HTML captures
+*_seats.txt
+*.html
+!popup.html
