@@ -132,6 +132,7 @@
     lastSeatSig: {},
     running: false,
     watching: false,
+    riskAck: false, // ticked per run for the risky Drop & check mode; never saved
     abortRequested: false,
     activeCourseCode: null,
     pageRenderSeq: 0,
@@ -255,6 +256,17 @@
       if (savedCfg.watchConfig) {
         state.watchConfig = { ...state.watchConfig, ...savedCfg.watchConfig };
         if (state.watchConfig.method === "drop-poll") state.watchConfig.method = "modify-grab";
+        // Older versions keyed options by slot+faculty only (no venue), which merged
+        // several classes of one vendor. Drop those saved lists and priorities.
+        const oldKey = (k) => typeof k === "string" && k.split("|").length < 3;
+        const wc = state.watchConfig;
+        for (const code of Object.keys(wc.fetched || {})) {
+          if ((wc.fetched[code].options || []).some((o) => oldKey(o.key))) delete wc.fetched[code];
+        }
+        for (const code of Object.keys(wc.priorities || {})) {
+          const pm = wc.priorities[code];
+          for (const r of Object.keys(pm)) if (pm[r] && oldKey(pm[r].key)) delete pm[r];
+        }
       }
     } catch (_) {}
   }
@@ -283,7 +295,9 @@
     for (const entry of CATEGORY_MAP) {
       if (entry.match.test(clean)) return { value: entry.value, label: entry.label };
     }
-    return { value: "", label: clean };
+    // Newer curricula use other names (e.g. "Programme Core Courses"): keep the name and
+    // match it against the Home page radio labels later.
+    return { value: clean ? `LABEL:${clean}` : "", label: clean };
   }
 
   function mapCourseOption(text) {
@@ -396,6 +410,7 @@
       const detailParts = classDetail.split("-").map((s) => s.trim());
       const classId = classIdFromMod || detailParts[0] || "";
       const erpId = detailParts[1] || "";
+      const venue = detailParts.slice(2).join("-");
 
       const entry = {
         courseCode: code,
@@ -407,12 +422,28 @@
         classId,
         slot,
         erpId,
+        venue,
         facultyName,
         genericType,
         hasDeleteBtn: Boolean(delBtn),
+        // Lab component: old codes end in P (BCSE302P); new batches reuse the theory code
+        // and say "Embedded Lab" in the title (BACSE203 ... - Embedded Lab).
+        isLab:
+          genericType === "LO" ||
+          FFCS.isLabSlot(slot) ||
+          /-\s*(embedded\s+)?lab(\s+only)?\s*$/i.test(col0),
       };
       liveRows.push(entry);
-      regMap[code] = entry;
+    }
+
+    // Store every row: a lab that shares its theory's code is kept under "CODE/LAB"
+    // so it does not overwrite the theory row.
+    for (const entry of liveRows) {
+      const sharesTheoryCode =
+        entry.isLab && liveRows.some((r) => r !== entry && !r.isLab && r.courseCode === entry.courseCode);
+      entry.mapKey = sharesTheoryCode ? `${entry.courseCode}/LAB` : entry.courseCode;
+      entry.label = sharesTheoryCode ? `${entry.courseCode} lab` : entry.courseCode;
+      regMap[entry.mapKey] = entry;
     }
 
     state.registeredMap = regMap;
@@ -420,30 +451,32 @@
       return true;
     }
 
-    // Pair *L theory entries with matching *P lab entries; keep standalone LO/SS courses
-    const pairedLabCodes = new Set();
-    for (const item of liveRows) {
-      if (item.genericType === "LO") continue;
+    // Pair each theory row with its lab: same code ("Embedded Lab") or the old *L / *P pair.
+    const findLabFor = (item) => {
       const base = item.courseCode.replace(/[A-Z]$/i, "");
-      const labMatch = liveRows.find(
-        (r) =>
-          r.courseCode !== item.courseCode &&
-          r.genericType === "LO" &&
-          (r.courseCode === `${base}P` || r.courseCode.startsWith(base))
+      return (
+        liveRows.find((r) => r !== item && r.isLab && r.courseCode === item.courseCode) ||
+        liveRows.find(
+          (r) =>
+            r !== item &&
+            r.isLab &&
+            r.courseCode !== item.courseCode &&
+            (r.courseCode === `${base}P` || r.courseCode.startsWith(base))
+        ) ||
+        null
       );
-      if (labMatch) pairedLabCodes.add(labMatch.courseCode);
+    };
+    const pairedLabs = new Set();
+    for (const item of liveRows) {
+      if (item.isLab) continue;
+      const labMatch = findLabFor(item);
+      if (labMatch) pairedLabs.add(labMatch);
     }
 
     const nextSubjects = replaceAll ? {} : { ...state.subjects };
     for (const item of liveRows) {
-      if (pairedLabCodes.has(item.courseCode)) continue;
-      const base = item.courseCode.replace(/[A-Z]$/i, "");
-      const labMatch = liveRows.find(
-        (r) =>
-          r.courseCode !== item.courseCode &&
-          r.genericType === "LO" &&
-          (r.courseCode === `${base}P` || r.courseCode.startsWith(base))
-      );
+      if (pairedLabs.has(item)) continue;
+      const labMatch = item.isLab ? null : findLabFor(item);
 
       nextSubjects[item.courseCode] = {
         courseCode: item.courseCode,
@@ -458,7 +491,7 @@
         facultyName: item.facultyName,
         hasDeleteBtn: item.hasDeleteBtn,
         strategy: labMatch ? "drop-pick" : "modify-swap",
-        labCourseCode: labMatch ? labMatch.courseCode : "",
+        labCourseCode: labMatch ? labMatch.mapKey : "", // registeredMap key of the paired lab
         labCourseId: labMatch ? labMatch.courseId : "",
         labClassId: labMatch ? labMatch.classId : "",
         labSlot: labMatch ? labMatch.slot : "",
@@ -721,7 +754,9 @@
     if (selAllBtn) selAllBtn.disabled = busy;
     if (selNoneBtn) selNoneBtn.disabled = busy;
     if (stopBtn) stopBtn.disabled = !busy;
-    if (watchStartBtn) watchStartBtn.disabled = busy;
+    if (watchStartBtn) {
+      watchStartBtn.disabled = busy || (state.watchConfig.method === "drop-cycle" && !state.riskAck);
+    }
     if (watchStopBtn) watchStopBtn.disabled = !(state.watching || state.watchConfig.active);
     const fetchBtn = document.getElementById("vtop-watch-fetch");
     if (fetchBtn) fetchBtn.disabled = busy;
@@ -742,6 +777,13 @@
       .map((code) => state.subjects[code]);
   }
 
+  function setRiskAck(on) {
+    state.riskAck = Boolean(on);
+    const box = document.getElementById("vtop-risk-ack");
+    if (box) box.checked = state.riskAck;
+    updateControlsDisabled();
+  }
+
   function switchTab(name) {
     document.querySelectorAll("#vtop-auto-hud .vtop-tab").forEach((t) => {
       t.classList.toggle("active", t.dataset.tab === name);
@@ -757,6 +799,8 @@
     const methodEl = document.getElementById("vtop-watch-method");
     const isNew = Boolean(sel && sel.value === "__NEW__");
     if (newRow) newRow.classList.toggle("vtop-hidden", !isNew);
+    const riskBox = document.getElementById("vtop-risk-box");
+    if (riskBox) riskBox.classList.toggle("vtop-hidden", isNew || state.watchConfig.method !== "drop-cycle");
     if (methodEl) {
       methodEl.disabled = isNew;
       if (isNew) methodEl.title = "New unregistered courses always poll the Add Page";
@@ -972,6 +1016,13 @@
           <button type="button" id="vtop-watch-fetch" class="vtop-btn vtop-btn-secondary vtop-btn-block">Fetch faculties</button>
           <div id="vtop-fac-summary" class="vtop-fac-summary"></div>
           <div id="vtop-fac-list" class="vtop-fac-list"></div>
+          <div id="vtop-risk-box" class="vtop-risk vtop-hidden">
+            <div class="vtop-risk-title">Security warning — Drop &amp; check mode</div>
+            <p>Every check <b>deletes your registered course</b> and enrolls it again. For a second or two each cycle your seat is free, and anyone registering at that moment can take it.</p>
+            <p>If that happens, the extension keeps retrying your old seat and your priorities, but it <b>cannot guarantee</b> you get any seat back. Fetching faculties for this course also drops it briefly.</p>
+            <p>Repeated delete / enroll is visible to VTOP and may be flagged. Use it only for co-requisite courses, at your own risk.</p>
+            <label class="vtop-risk-ack"><input type="checkbox" id="vtop-risk-ack"> I understand and accept the risk for this run</label>
+          </div>
           <div class="vtop-row">
             <button type="button" id="vtop-watch-start" class="vtop-btn vtop-btn-primary vtop-grow">Start watching</button>
             <button type="button" id="vtop-watch-stop" class="vtop-btn vtop-btn-danger" disabled>Stop</button>
@@ -999,11 +1050,16 @@
               <select id="vtop-watch-method">
                 <option value="modify-grab">Modify (safe: keeps your seat)</option>
                 <option value="modify-then-drop">Peek Modify, then Drop &amp; Add (risky)</option>
+                <option value="drop-cycle">Drop &amp; check — co-requisite courses (risky)</option>
               </select>
             </label>
             <label class="vtop-setting">
               <span>Check every (ms)</span>
               <input type="number" id="vtop-watch-interval" min="300" max="60000" step="100">
+            </label>
+            <label class="vtop-setting">
+              <span>Drop &amp; check every (s, min 5)</span>
+              <input type="number" id="vtop-watch-dropsec" min="5" max="900" step="1">
             </label>
             <label class="vtop-setting">
               <span>Keep upgrading to a higher priority</span>
@@ -1142,6 +1198,9 @@
     const wMethodEl = document.getElementById("vtop-watch-method");
     const wIntEl = document.getElementById("vtop-watch-interval");
     const wUpgradeEl = document.getElementById("vtop-watch-upgrade");
+    const wDropSecEl = document.getElementById("vtop-watch-dropsec");
+    const riskAckEl = document.getElementById("vtop-risk-ack");
+    riskAckEl.addEventListener("change", () => setRiskAck(riskAckEl.checked));
 
     wNewCodeEl.value = state.watchConfig.newCourseCode || "";
     wNewCatEl.value = state.watchConfig.newCategory || "SPE";
@@ -1149,6 +1208,7 @@
     wMethodEl.value = state.watchConfig.method || "modify-grab";
     wIntEl.value = String(state.watchConfig.intervalMs || 1500);
     wUpgradeEl.checked = state.watchConfig.keepUpgrading !== false;
+    wDropSecEl.value = String(state.watchConfig.dropCycleSec || 15);
 
     const syncWatchCfg = () => {
       state.watchConfig.courseCode = wCourseEl.value;
@@ -1158,11 +1218,13 @@
       state.watchConfig.method = wMethodEl.value;
       state.watchConfig.intervalMs = Math.max(300, parseInt(wIntEl.value, 10) || 1500);
       state.watchConfig.keepUpgrading = wUpgradeEl.checked;
+      state.watchConfig.dropCycleSec = Math.max(5, parseInt(wDropSecEl.value, 10) || 15);
       updateWatchNewCourseVisibility();
+      updateControlsDisabled();
       persistConfig();
       renderFacultyOptions();
     };
-    [wCourseEl, wNewCodeEl, wNewCatEl, wSlotEl, wMethodEl, wIntEl, wUpgradeEl].forEach((el) => {
+    [wCourseEl, wNewCodeEl, wNewCatEl, wSlotEl, wMethodEl, wIntEl, wUpgradeEl, wDropSecEl].forEach((el) => {
       el.addEventListener("change", syncWatchCfg);
       el.addEventListener("input", syncWatchCfg);
     });
@@ -1244,7 +1306,9 @@
       } else {
         const ok = scanRegisteredTable(true);
         addLog(
-          ok ? `Scanned ${Object.keys(state.subjects).length} course(s) for ${state.studentId}.` : "Registered table not found.",
+          ok
+            ? `Scanned ${Object.keys(state.subjects).length} course(s) (${Object.keys(state.registeredMap).length} rows incl. labs) for ${state.studentId}.`
+            : "Registered table not found.",
           ok ? "ok" : "warn"
         );
       }
@@ -1390,11 +1454,60 @@
     await waitUntil(() => detectScreen() === "homepage", 10000, 40, "Course Registration Option");
   }
 
+  function findCategoryRadio(categoryValue) {
+    const pw = getPageWrapper();
+    if (!pw || !categoryValue) return null;
+    const radios = Array.from(pw.querySelectorAll('input[name="registrationOption"]'));
+    if (!categoryValue.startsWith("LABEL:")) {
+      return radios.find((r) => r.value === categoryValue) || null;
+    }
+    const squash = (t) => normUpper(t).replace(/[^A-Z]/g, "");
+    const want = squash(categoryValue.slice(6));
+    const textOf = (r) => {
+      const lbl = r.closest("label") || (r.id ? pw.querySelector(`label[for="${r.id}"]`) : null);
+      return squash((lbl || r.parentElement || r).textContent || r.value);
+    };
+    return (
+      radios.find((r) => textOf(r) === want) ||
+      radios.find((r) => {
+        const t = textOf(r);
+        return t.length > 3 && (t.includes(want) || want.includes(t));
+      }) ||
+      null
+    );
+  }
+
+  function categoryName(categoryValue) {
+    return String(categoryValue || "").replace(/^LABEL:/, "") || "(unknown)";
+  }
+
+  // Before ANY drop: make sure the course's category can be opened on the Home page,
+  // otherwise the course could be deleted with no way to add it back.
+  async function verifyCategoryReachable(subject) {
+    const cat = subject.categoryValue;
+    state.verifiedCats = state.verifiedCats || new Set();
+    if (cat && state.verifiedCats.has(cat)) return;
+    let ok = false;
+    if (cat) {
+      await navigateToHomepage();
+      ok = Boolean(findCategoryRadio(cat));
+    }
+    await navigateToModifyTable();
+    if (!ok) {
+      const err = new Error(
+        `NOT dropping ${subject.courseCode}: category "${categoryName(cat)}" was not found on the Home page, so it could not be added back. Your seat is unchanged.`
+      );
+      err.fatal = true;
+      throw err;
+    }
+    state.verifiedCats.add(cat);
+  }
+
   async function selectCategoryAndProceed(categoryValue) {
     const pw = getPageWrapper();
-    const radio = pw.querySelector(`input[name="registrationOption"][value="${categoryValue}"]`);
+    const radio = findCategoryRadio(categoryValue);
     if (!radio) {
-      throw new Error(`Category radio "${categoryValue}" not found on Homepage`);
+      throw new Error(`Category "${categoryName(categoryValue)}" not found on Homepage`);
     }
     radio.checked = true;
     radio.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1674,6 +1787,7 @@
     if (subject.hasDeleteBtn === false) {
       throw new Error(`${subject.courseCode} has no Delete button (-NA-)`);
     }
+    await verifyCategoryReachable(subject);
     await navigateToModifyTable();
 
     const pw = getPageWrapper();
@@ -1858,8 +1972,31 @@
       throw new Error(`Modify button not found for ${orig.courseCode}`);
     }
     await waitForPageAction(() => modBtn.click(), `Open Modify ${orig.courseCode}`);
-    await inspectAndHandleSwal(true);
+    const sw = await inspectAndHandleSwal(false);
+    if (sw && /co-?requisite|not allowed to modify|delete and enroll/i.test(sw.text)) {
+      markCoRequisite(orig.courseCode);
+      const err = new Error(
+        `${orig.courseCode} has a co-requisite lab — VTOP blocks Modify for it. Use Settings → Method → "Drop & check" (risky) to watch it.`
+      );
+      err.coreq = true;
+      err.fatal = true;
+      throw err;
+    }
+    if (sw && sw.isError) throw new Error(sw.text || "VTOP returned an error alert");
     await waitUntil(() => detectScreen() === "modify-edit", 25000, 40, "Modify Slot page");
+  }
+
+  // Courses VTOP refuses to Modify (theory + co-requisite lab), remembered per student.
+  function markCoRequisite(code) {
+    const all = state.watchConfig.coreq || (state.watchConfig.coreq = {});
+    if (!all[code]) {
+      all[code] = true;
+      persistConfig();
+    }
+  }
+
+  function isCoRequisite(code) {
+    return Boolean(state.watchConfig.coreq && state.watchConfig.coreq[code]);
   }
 
   async function runDropAndPickCycle(subject, includeDelete) {
@@ -2063,8 +2200,18 @@
     return ka === kb || ka.includes(kb) || kb.includes(ka);
   }
 
-  function optionKey(slot, faculty) {
-    return `${slotKey(slot)}|${facKey(faculty)}`;
+  function venueKey(venue) {
+    return normUpper(venue).replace(/[^A-Z0-9]/g, "");
+  }
+
+  // Same vendor/faculty can run several classes in one slot (e.g. ETHNUS in F2+TF2 at
+  // AB3-513, AB3-608 ...); the venue tells them apart.
+  function sameVenue(a, b) {
+    return !venueKey(a) || !venueKey(b) || venueKey(a) === venueKey(b);
+  }
+
+  function optionKey(slot, faculty, venue = "") {
+    return `${slotKey(slot)}|${facKey(faculty)}|${venueKey(venue)}`;
   }
 
   function courseBase(code) {
@@ -2083,7 +2230,7 @@
     const reg = Object.values(state.registeredMap);
     if (reg.length) {
       for (const r of reg) {
-        if (courseBase(r.courseCode) !== base) out.push({ code: r.courseCode, slot: r.slot });
+        if (courseBase(r.courseCode) !== base) out.push({ code: r.label || r.courseCode, slot: r.slot });
       }
     } else {
       for (const s of Object.values(state.subjects)) {
@@ -2157,17 +2304,17 @@
   }
 
   function labKeySet(labs) {
-    return labs.map((l) => optionKey(l.slot, l.faculty)).sort().join(",");
+    return labs.map((l) => optionKey(l.slot, l.faculty, l.venue)).sort().join(",");
   }
 
   // On the open selection screen: list every theory faculty and, by clicking each open
   // theory option (read-only, never submitted), the lab slots VTOP offers with it.
-  async function collectFacultyOptions(slotFilter) {
+  async function collectFacultyOptions(slotFilter, quick = false) {
     const first = readSlotRows();
     const staticLabs = first.lab;
     const staticSig = labKeySet(staticLabs);
     const options = first.theory.map((r) => ({
-      key: optionKey(r.slot, r.faculty),
+      key: optionKey(r.slot, r.faculty, r.venue),
       slot: r.slot,
       venue: r.venue,
       faculty: r.faculty,
@@ -2186,8 +2333,8 @@
 
       let labs = staticLabs;
       let fromClick = false;
-      if (opt.open) {
-        const live = readSlotRows().theory.find((r) => r.open && optionKey(r.slot, r.faculty) === opt.key);
+      if (opt.open && !quick) {
+        const live = readSlotRows().theory.find((r) => r.open && optionKey(r.slot, r.faculty, r.venue) === opt.key);
         if (live) {
           setWatchStatus(`Loading labs: ${opt.faculty} (${opt.slot})...`);
           const sw = await clickAndSettle(live.radio, `lab slots for ${opt.slot}`);
@@ -2233,6 +2380,39 @@
     try {
       await navigateToModifyTable();
       const reg = state.registeredMap[code];
+      if (reg && isCoRequisite(code)) {
+        if (cfg.method !== "drop-cycle" || !state.riskAck) {
+          throw new Error(
+            `${code} has a co-requisite lab; its faculty list is only visible after dropping it. Choose Settings → Method → "Drop & check" and tick the risk box to fetch it.`
+          );
+        }
+        const cat = reg.categoryValue || state.subjects[code]?.categoryValue;
+        const fb = captureSeat(code);
+        let options = [];
+        addLog(`Dropping ${code} briefly to read its faculty list (old seat: ${fb.faculty}, ${fb.slot}).`, "warn");
+        state.critical = true;
+        try {
+          await dropForCycle(code);
+          await openAddPageFor(code, cat);
+          options = await collectFacultyOptions(cfg.slot, true);
+          const back = await tryFillPriority([fb], Infinity, occupiedSlots(code));
+          if (back) await finishRegistration({ courseCode: code, courseOption: "RGR" });
+        } catch (e) {
+          if (e.fatal) throw e;
+          addLog(`Problem during the brief drop: ${e.message}`, "err");
+        } finally {
+          await navigateToModifyTable();
+          if (!state.registeredMap[code] && !(await restoreSeat(code, fb, cat))) {
+            addLog(`NOT REGISTERED in ${code}! Old seat was ${fb.faculty} (${fb.slot}). Register it manually now.`, "err");
+          }
+          state.critical = false;
+        }
+        cfg.fetched[code] = { at: Date.now(), source: "add-drop", options };
+        persistConfig();
+        addLog(`Found ${options.length} faculty option(s) for ${code} (labs are picked when a seat is grabbed).`, "ok");
+        setWatchStatus(`Fetched ${options.length} option(s) for ${code}`);
+        return;
+      }
       if (reg) {
         await openModifyScreenForCourse({ courseCode: code, courseId: reg.courseId });
       } else {
@@ -2258,6 +2438,9 @@
         setWatchStatus("Fetch stopped");
       } else {
         addLog(`Faculty fetch failed: ${err.message}`, "err");
+        if (err.coreq) {
+          addLog("VTOP only shows this course's faculties on the Add page, which needs the course dropped first.", "warn");
+        }
         setWatchStatus(`Fetch failed: ${err.message}`);
       }
     } finally {
@@ -2338,7 +2521,15 @@
 
     if (!data) {
       box.appendChild(
-        el("div", "vtop-fac-empty", code ? `Click "Fetch Faculties" to load ${code}.` : "Pick a course above.")
+        el(
+          "div",
+          "vtop-fac-empty",
+          !code
+            ? "Pick a course above."
+            : isCoRequisite(code) && state.registeredMap[code]
+            ? `${code} has a co-requisite lab, so VTOP won't open Modify for it. Its faculty list is only visible on the Add page after dropping the course.`
+            : `Click "Fetch faculties" to load ${code}.`
+        )
       );
       return;
     }
@@ -2383,7 +2574,7 @@
       sel.addEventListener("change", () => {
         for (const r of Object.keys(pm)) if (pm[r] && pm[r].key === opt.key) delete pm[r];
         const v = Number(sel.value);
-        if (v) pm[v] = { key: opt.key, slot: opt.slot, faculty: opt.faculty, erpId: opt.erpId };
+        if (v) pm[v] = { key: opt.key, slot: opt.slot, faculty: opt.faculty, erpId: opt.erpId, venue: opt.venue || "" };
         persistConfig();
         renderFacultyOptions();
       });
@@ -2481,6 +2672,7 @@
     const hit = queue.find(
       (q) =>
         sameSlot(q.slot, reg.slot) &&
+        sameVenue(q.venue, reg.venue) &&
         (facultyMatches(q.faculty, reg.facultyName) ||
           (q.erpId && reg.erpId && normUpper(q.erpId) === normUpper(reg.erpId)))
     );
@@ -2512,7 +2704,12 @@
       if (prio.rank >= belowRank) break;
       checkAbort();
       const row = readSlotRows().theory.find(
-        (r) => r.open && !r.current && sameSlot(r.slot, prio.slot) && facultyMatches(r.faculty, prio.faculty)
+        (r) =>
+          r.open &&
+          !r.current &&
+          sameSlot(r.slot, prio.slot) &&
+          facultyMatches(r.faculty, prio.faculty) &&
+          sameVenue(r.venue, prio.venue)
       );
       if (!row) continue;
 
@@ -2549,6 +2746,70 @@
     return null;
   }
 
+  // Your current seat (theory + paired lab), used as a fallback before any drop.
+  function captureSeat(code) {
+    const reg = state.registeredMap[code];
+    if (!reg) return null;
+    const lab = Object.values(state.registeredMap).find(
+      (r) => r !== reg && r.isLab && courseBase(r.courseCode) === courseBase(code)
+    );
+    return {
+      rank: 99,
+      key: optionKey(reg.slot, reg.facultyName, reg.venue),
+      venue: reg.venue || "",
+      slot: reg.slot,
+      faculty: reg.facultyName,
+      erpId: reg.erpId,
+      labPref: lab ? lab.slot : "",
+      forced: true,
+      fallback: true,
+    };
+  }
+
+  async function openAddPageFor(code, catValue) {
+    await navigateToHomepage();
+    await selectCategoryAndProceed(catValue);
+    await openCourseSelection({ courseCode: code, courseId: "", categoryValue: catValue });
+  }
+
+  // Re-register a saved old seat right away. Returns true if the course is registered afterwards.
+  async function restoreSeat(code, fb, catValue) {
+    if (!fb || state.registeredMap[code]) return Boolean(state.registeredMap[code]);
+    addLog(`FAIL-SAFE: re-registering old seat ${fb.faculty} (${fb.slot}${fb.labPref ? " / " + fb.labPref : ""})...`, "warn");
+    try {
+      await openAddPageFor(code, catValue);
+      const back = await tryFillPriority([fb], Infinity, occupiedSlots(code));
+      if (back) await finishRegistration({ courseCode: code, courseOption: "RGR" });
+    } catch (e) {
+      addLog(`Old seat restore attempt failed: ${e.message}`, "err");
+    }
+    await navigateToModifyTable();
+    if (state.registeredMap[code]) {
+      addLog(`FAIL-SAFE OK: back on ${state.registeredMap[code].facultyName} (${state.registeredMap[code].slot}).`, "warn");
+      SOUND.change();
+      return true;
+    }
+    addLog(`FAIL-SAFE: old seat not available right now — will keep trying it (and your priorities).`, "err");
+    SOUND.error();
+    return false;
+  }
+
+  // Drop a course for drop-based flows; stops cleanly if VTOP refuses (e.g. asks for an OTP).
+  async function dropForCycle(code) {
+    try {
+      await deleteCourseAndHandleConfirm({ ...(state.subjects[code] || {}), ...state.registeredMap[code] });
+    } catch (e) {
+      if (state.registeredMap[code]) {
+        const f = new Error(
+          `Could not drop ${code} (${e.message}). VTOP may want an OTP for deletes — Drop & check can't run automatically. Your seat is unchanged.`
+        );
+        f.fatal = true;
+        throw f;
+      }
+      throw e;
+    }
+  }
+
   function describeHolding(rank) {
     if (rank === null) return "not registered";
     if (rank === Infinity) return "holding a seat outside the queue";
@@ -2561,8 +2822,8 @@
   function noteSeatChanges(code, source) {
     const rows = readSlotRows();
     const map = new Map();
-    for (const r of rows.theory) map.set(`${r.slot} · ${r.faculty}`, r.open ? r.seats : "Full");
-    for (const r of rows.lab) map.set(`Lab ${r.slot} · ${r.faculty}`, r.open ? r.seats : "Full");
+    for (const r of rows.theory) map.set(`${r.slot} · ${r.faculty} · ${r.venue}`, r.open ? r.seats : "Full");
+    for (const r of rows.lab) map.set(`Lab ${r.slot} · ${r.faculty} · ${r.venue}`, r.open ? r.seats : "Full");
 
     const prev = seatWatch.code === code && seatWatch.source === source ? seatWatch.map : null;
     seatWatch.code = code;
@@ -2589,7 +2850,7 @@
     const data = state.watchConfig.fetched[code];
     if (data) {
       for (const opt of data.options) {
-        const r = rows.theory.find((x) => optionKey(x.slot, x.faculty) === opt.key);
+        const r = rows.theory.find((x) => optionKey(x.slot, x.faculty, x.venue) === opt.key);
         if (r) {
           opt.seats = r.seats;
           opt.open = r.open;
@@ -2624,6 +2885,16 @@
     if (!queue.length) {
       addLog(`Set at least one priority (P1–P5) for ${code} — fetch faculties first.`, "warn");
       return;
+    }
+    if (cfg.method === "drop-cycle" && !state.riskAck) {
+      addLog('Drop & check is risky — tick "I understand and accept the risk" first.', "warn");
+      return;
+    }
+    if (cfg.method === "drop-cycle") {
+      addLog(
+        `RISK: Drop & check deletes ${code} every cycle; your seat is open to others for a moment each time.`,
+        "err"
+      );
     }
 
     state.watching = true;
@@ -2677,46 +2948,8 @@
         state.subjects[code]?.categoryValue ||
         (cfg.courseCode === "__NEW__" ? cfg.newCategory : "");
 
-      // Your current seat (theory + paired lab), kept as a fallback before any drop.
-      const captureFallback = () => {
-        const reg = state.registeredMap[code];
-        if (!reg) return null;
-        const lab = Object.values(state.registeredMap).find(
-          (r) => r.courseCode !== code && courseBase(r.courseCode) === courseBase(code)
-        );
-        return {
-          rank: 99,
-          key: optionKey(reg.slot, reg.facultyName),
-          slot: reg.slot,
-          faculty: reg.facultyName,
-          erpId: reg.erpId,
-          labPref: lab ? lab.slot : "",
-          forced: true,
-          fallback: true,
-        };
-      };
-
-      // Re-register the saved old seat right away (used when the new seat could not be taken).
-      const restoreOldSeat = async () => {
-        const fb = cfg.active && cfg.active.fallback;
-        if (!fb || state.registeredMap[code]) return;
-        addLog(`FAIL-SAFE: re-registering old seat ${fb.faculty} (${fb.slot}${fb.labPref ? " / " + fb.labPref : ""})...`, "warn");
-        try {
-          await openAddPage(catValue);
-          const back = await tryFillPriority([fb], Infinity, occupiedSlots(code));
-          if (back) await finishRegistration({ courseCode: code, courseOption: "RGR" });
-        } catch (e) {
-          addLog(`Old seat restore attempt failed: ${e.message}`, "err");
-        }
-        await navigateToModifyTable();
-        if (state.registeredMap[code]) {
-          addLog(`FAIL-SAFE OK: back on ${state.registeredMap[code].facultyName} (${state.registeredMap[code].slot}).`, "warn");
-          SOUND.change();
-        } else {
-          addLog(`FAIL-SAFE: old seat not available right now — will keep trying it (and your priorities) on the Add page.`, "err");
-          SOUND.error();
-        }
-      };
+      const captureFallback = () => captureSeat(code);
+      const restoreOldSeat = () => restoreSeat(code, cfg.active && cfg.active.fallback, catValue);
 
       while (true) {
         checkAbort();
@@ -2784,6 +3017,53 @@
             } else {
               onAddPage = false;
             }
+            continue;
+          }
+
+            // Opt-in risky mode for co-requisite courses (VTOP blocks Modify for them):
+          // drop -> read Add page -> take best open priority, else re-take old seat -> wait.
+          if (method === "drop-cycle") {
+            const fb = captureFallback();
+            cfg.active.fallback = fb;
+            persistConfig();
+            const candidates = queue.filter((q) => q.rank < rank);
+            setWatchStatus(`#${checkCount} · dropping for a check...`);
+            state.critical = true; // Stop waits until we hold a seat again
+            try {
+              await navigateToModifyTable();
+              await dropForCycle(code);
+              await openAddPage(catValue);
+              noteSeatChanges(code, "add");
+              const snap = scrapeCourseSelectionSeats();
+              exportCourseSeatsTxt({ courseCode: code, categoryValue: catValue }, "Drop & check (Add Page)", snap.theory, snap.lab, true);
+              const hit = await tryFillPriority(candidates.concat([fb]), Infinity, occupied);
+              if (hit) {
+                try {
+                  await finishRegistration({ courseCode: code, courseOption: "RGR" });
+                } catch (e) {
+                  addLog(`${prioTag(hit.prio)} registration failed: ${e.message}`, "err");
+                }
+              } else {
+                addLog("Nothing open on the Add page, not even the old seat.", "err");
+              }
+              await navigateToModifyTable();
+              if (!state.registeredMap[code]) await restoreOldSeat();
+            } finally {
+              state.critical = false;
+              onAddPage = false;
+            }
+            reportGrab(rank);
+            consecutiveErrors = 0;
+            if (!state.registeredMap[code]) {
+              // Emergency: no seat. Next loop polls the Add page at the fast interval for priorities + old seat.
+              setWatchStatus("NOT REGISTERED — retrying old seat + priorities");
+              continue;
+            }
+            const dropMs = Math.max(5, cfg.dropCycleSec || 15) * 1000;
+            setWatchStatus(
+              `#${checkCount} · ${describeHolding(rankOfRegistration(code, queue))} · next drop & check in ${dropMs / 1000}s · ${ts()}`
+            );
+            await sleep(dropMs);
             continue;
           }
 
@@ -2877,6 +3157,7 @@
       state.watching = false;
       state.abortRequested = false;
       state.activeCourseCode = null;
+      setRiskAck(false);
       if (!keepActive) {
         cfg.active = null;
         persistConfig();
@@ -2898,6 +3179,35 @@
     if (Date.now() - (active.startedAt || 0) > 12 * 60 * 60 * 1000) {
       state.watchConfig.active = null;
       persistConfig();
+      return;
+    }
+    if (state.watchConfig.method === "drop-cycle") {
+      const fb = active.fallback;
+      state.watchConfig.active = null;
+      persistConfig();
+      if (!fb) {
+        addLog("Page reloaded — Drop & check does not restart by itself. Tick the risk box and start again.", "warn");
+        return;
+      }
+      addLog(`Page reloaded during Drop & check — checking you still hold ${active.code}...`, "warn");
+      setTimeout(async () => {
+        if (state.running || state.watching) return;
+        state.running = true;
+        updateControlsDisabled();
+        try {
+          await navigateToModifyTable();
+          const cat = state.subjects[active.code]?.categoryValue || state.watchConfig.newCategory;
+          if (!state.registeredMap[active.code] && !(await restoreSeat(active.code, fb, cat))) {
+            addLog(`NOT REGISTERED in ${active.code}! Old seat was ${fb.faculty} (${fb.slot}). Register it manually now.`, "err");
+          }
+        } catch (e) {
+          addLog(`Emergency restore failed: ${e.message}`, "err");
+          SOUND.error();
+        } finally {
+          state.running = false;
+          updateControlsDisabled();
+        }
+      }, 2000);
       return;
     }
     if (getWatchCourseCode() !== active.code || !getOrderedPriorities(active.code).length) return;

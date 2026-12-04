@@ -397,3 +397,34 @@
 .vtop-log-ok { color: var(--green); }
 .vtop-log-warn { color: var(--orange-dk); }
 .vtop-log-err { color: var(--red); }
+
+/* ---------- risky-mode security warning ---------- */
+.vtop-risk {
+  padding: 10px 12px;
+  border: 1px solid var(--red);
+  border-left: 4px solid var(--red);
+  background: #fff4f1;
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.vtop-risk-title {
+  margin-bottom: 4px;
+  font-family: var(--serif);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--red);
+}
+.vtop-risk p { margin: 0 0 6px; }
+.vtop-risk b { color: var(--red); }
+#vtop-auto-hud .vtop-risk-ack {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #dfb0a6;
+  font-weight: 600;
+  cursor: pointer;
+}
+#vtop-auto-hud .vtop-risk-ack input { accent-color: var(--red); }
