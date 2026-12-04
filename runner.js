@@ -26,6 +26,103 @@
     { match: /second major/i, value: "SM" },
   ];
 
+  // ---------- FFCS timetable grid + slot clash helpers ----------
+  // Edit GRID if the timetable changes. Each cell is "THEORY/LAB" for that day + period;
+  // an empty theory part means the period is lab-only. Periods 1-6 morning, 7-12 evening.
+  const FFCS = (() => {
+    const DAYS = ["MON", "TUE", "WED", "THU", "FRI"];
+    const GRID = {
+      MON: ["A1/L1", "F1/L2", "D1/L3", "TB1/L4", "TG1/L5", "S11/L6", "A2/L31", "F2/L32", "D2/L33", "TB2/L34", "TG2/L35", "S3/L36"],
+      TUE: ["B1/L7", "G1/L8", "E1/L9", "TC1/L10", "TAA1/L11", "/L12", "B2/L37", "G2/L38", "E2/L39", "TC2/L40", "TAA2/L41", "S1/L42"],
+      WED: ["C1/L13", "A1/L14", "F1/L15", "TD1/L16", "TBB1/L17", "/L18", "C2/L43", "A2/L44", "F2/L45", "TD2/L46", "TBB2/L47", "S4/L48"],
+      THU: ["D1/L19", "B1/L20", "G1/L21", "TE1/L22", "TCC1/L23", "/L24", "D2/L49", "B2/L50", "G2/L51", "TE2/L52", "TCC2/L53", "S2/L54"],
+      FRI: ["E1/L25", "C1/L26", "TA1/L27", "TF1/L28", "TDD1/L29", "S15/L30", "E2/L55", "C2/L56", "TA2/L57", "TF2/L58", "TDD2/L59", "/L60"],
+    };
+
+    // slot token -> [{ day, period }]
+    const SLOT_CELLS = {};
+    for (const day of DAYS) {
+      GRID[day].forEach((pair, i) => {
+        const cell = { day, period: i + 1 };
+        for (const token of pair.split("/")) {
+          if (!token) continue;
+          (SLOT_CELLS[token] = SLOT_CELLS[token] || []).push(cell);
+        }
+      });
+    }
+
+    const cellId = (c) => `${c.day}-${c.period}`;
+
+    function splitSlots(str) {
+      return String(str || "")
+        .toUpperCase()
+        .split(/[^A-Z0-9]+/)
+        .filter(Boolean);
+    }
+
+    function isKnownSlot(token) {
+      return Object.prototype.hasOwnProperty.call(SLOT_CELLS, token);
+    }
+
+    function isLabSlot(str) {
+      const tokens = splitSlots(str);
+      return tokens.length > 0 && tokens.every((t) => /^L\d+$/.test(t) && isKnownSlot(t));
+    }
+
+    function isSlotString(str) {
+      const tokens = splitSlots(str);
+      return tokens.length > 0 && tokens.every(isKnownSlot);
+    }
+
+    // "Morning" / "Evening" / "Mixed" / "" for a slot string like "B2+TB2" or "L13+L14".
+    function sessionOf(str) {
+      const periods = splitSlots(str).flatMap((t) => (SLOT_CELLS[t] || []).map((c) => c.period));
+      if (!periods.length) return "";
+      if (periods.every((p) => p <= 6)) return "Morning";
+      if (periods.every((p) => p >= 7)) return "Evening";
+      return "Mixed";
+    }
+
+    // occupied: [{ code, slot }]. Returns [{ code, tokens: [...] }] for every occupied
+    // course that shares at least one day+period cell with slotStr.
+    function findClashes(slotStr, occupied) {
+      const owners = {};
+      for (const occ of occupied || []) {
+        for (const token of splitSlots(occ.slot)) {
+          for (const cell of SLOT_CELLS[token] || []) {
+            (owners[cellId(cell)] = owners[cellId(cell)] || []).push({ code: occ.code, token });
+          }
+        }
+      }
+      const byCode = new Map();
+      for (const token of splitSlots(slotStr)) {
+        for (const cell of SLOT_CELLS[token] || []) {
+          for (const hit of owners[cellId(cell)] || []) {
+            if (!byCode.has(hit.code)) byCode.set(hit.code, new Set());
+            byCode.get(hit.code).add(hit.token);
+          }
+        }
+      }
+      return Array.from(byCode, ([code, tokens]) => ({ code, tokens: Array.from(tokens) }));
+    }
+
+    function formatClashes(clashes) {
+      return clashes.map((c) => `${c.code}: ${c.tokens.join("+")}`).join(", ");
+    }
+
+    return {
+      GRID,
+      SLOT_CELLS,
+      splitSlots,
+      isKnownSlot,
+      isLabSlot,
+      isSlotString,
+      sessionOf,
+      findClashes,
+      formatClashes,
+    };
+})();
+
   const state = {
     studentId: "DEFAULT",
     subjects: {},
@@ -45,6 +142,7 @@
       maxRetries: 15,
       autoDismissSwal: true,
       saveSeatsTxt: true,
+      soundOn: true,
     },
     watchConfig: {
       courseCode: "__NEW__",
@@ -55,7 +153,57 @@
       labSlot: "",
       method: "modify-grab",
       intervalMs: 1500,
+      keepUpgrading: true,
+      fetched: {}, // courseCode -> { at, source, options: [...] }
+      priorities: {}, // courseCode -> { "1": { key, slot, faculty, erpId }, ... }
+      labPrefs: {}, // courseCode -> { optionKey: "L13+L14" }
+      forced: {}, // courseCode -> { optionKey: true } (clashing options the user force-allowed)
     },
+  };
+
+  // ---------- Sound alerts (Web Audio, no files needed) ----------
+  let audioCtx = null;
+
+  // Browsers only allow audio after a user click, so this is called from HUD clicks.
+  function ensureAudio() {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+    } catch (_) {
+      audioCtx = null;
+    }
+    return audioCtx;
+  }
+
+  // notes: [[frequencyHz, seconds, waveType, volume], ...] played one after another.
+  function playTones(notes, force = false) {
+    if (!state.settings.soundOn && !force) return;
+    const ctx = ensureAudio();
+    if (!ctx) return;
+    let t = ctx.currentTime + 0.03;
+    for (const [freq, dur, type = "sine", vol = 0.25] of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type;
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(vol, t + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + dur + 0.03);
+      t += dur + 0.05;
+    }
+  }
+
+  const SOUND = {
+    // two short beeps: something in the seat list changed
+    change: (force) => playTones([[880, 0.11, "square", 0.12], [880, 0.11, "square", 0.12]], force),
+    // rising chime: a priority was grabbed / swapped successfully
+    success: (force) =>
+      playTones([[523, 0.13], [659, 0.13], [784, 0.13], [1047, 0.45, "sine", 0.3]], force),
+    // low buzz: watcher stopped because of an error / logout
+    error: (force) => playTones([[220, 0.3, "sawtooth", 0.12], [165, 0.45, "sawtooth", 0.12]], force),
   };
 
   function norm(text) {
@@ -106,6 +254,7 @@
       }
       if (savedCfg.watchConfig) {
         state.watchConfig = { ...state.watchConfig, ...savedCfg.watchConfig };
+        if (state.watchConfig.method === "drop-poll") state.watchConfig.method = "modify-grab";
       }
     } catch (_) {}
   }
@@ -335,6 +484,7 @@
     persistConfig();
     renderSubjectList();
     renderWatchCourseOptions();
+    renderFacultyOptions();
     return true;
   }
 
@@ -572,7 +722,14 @@
     if (selNoneBtn) selNoneBtn.disabled = busy;
     if (stopBtn) stopBtn.disabled = !busy;
     if (watchStartBtn) watchStartBtn.disabled = busy;
-    if (watchStopBtn) watchStopBtn.disabled = !state.watching;
+    if (watchStopBtn) watchStopBtn.disabled = !(state.watching || state.watchConfig.active);
+    const fetchBtn = document.getElementById("vtop-watch-fetch");
+    if (fetchBtn) fetchBtn.disabled = busy;
+    const watchCourseSel = document.getElementById("vtop-watch-course");
+    if (watchCourseSel) watchCourseSel.disabled = busy;
+    document.querySelectorAll(".vtop-fac-prio, .vtop-fac-labsel").forEach((s) => {
+      s.disabled = busy;
+    });
 
     document.querySelectorAll(".vtop-single-btn").forEach((b) => {
       b.disabled = busy;
@@ -585,14 +742,21 @@
       .map((code) => state.subjects[code]);
   }
 
+  function switchTab(name) {
+    document.querySelectorAll("#vtop-auto-hud .vtop-tab").forEach((t) => {
+      t.classList.toggle("active", t.dataset.tab === name);
+    });
+    document.querySelectorAll("#vtop-auto-hud .vtop-pane").forEach((p) => {
+      p.classList.toggle("active", p.dataset.pane === name);
+    });
+  }
+
   function updateWatchNewCourseVisibility() {
     const sel = document.getElementById("vtop-watch-course");
-    const newCodeWrap = document.getElementById("vtop-watch-newcode-wrap");
-    const newCatWrap = document.getElementById("vtop-watch-newcat-wrap");
+    const newRow = document.getElementById("vtop-watch-new-row");
     const methodEl = document.getElementById("vtop-watch-method");
     const isNew = Boolean(sel && sel.value === "__NEW__");
-    if (newCodeWrap) newCodeWrap.classList.toggle("vtop-watch-hidden", !isNew);
-    if (newCatWrap) newCatWrap.classList.toggle("vtop-watch-hidden", !isNew);
+    if (newRow) newRow.classList.toggle("vtop-hidden", !isNew);
     if (methodEl) {
       methodEl.disabled = isNew;
       if (isNew) methodEl.title = "New unregistered courses always poll the Add Page";
@@ -641,7 +805,7 @@
       const empty = document.createElement("div");
       empty.className = "vtop-empty-state";
       empty.textContent =
-        'No courses loaded for this account yet. Open "View / Modify" or click "Scan Table" above to load your registered courses.';
+        'No courses loaded yet. Open "View / Modify" on VTOP or click "Scan table" above.';
       container.appendChild(empty);
       return;
     }
@@ -704,7 +868,7 @@
       const isDropPick = subj.strategy === "drop-pick";
       const primaryBtn = document.createElement("button");
       primaryBtn.type = "button";
-      primaryBtn.className = "vtop-btn vtop-btn-primary vtop-btn-mini vtop-single-btn";
+      primaryBtn.className = "vtop-btn vtop-btn-primary vtop-btn-sm vtop-single-btn";
       primaryBtn.textContent = isDropPick ? "Drop & Pick" : "Modify Swap";
       primaryBtn.disabled = state.running || state.watching;
       primaryBtn.addEventListener("click", () =>
@@ -713,30 +877,30 @@
 
       const pickOnlyBtn = document.createElement("button");
       pickOnlyBtn.type = "button";
-      pickOnlyBtn.className = "vtop-btn vtop-btn-muted vtop-btn-mini vtop-single-btn";
+      pickOnlyBtn.className = "vtop-btn vtop-btn-ghost vtop-btn-sm vtop-single-btn";
       pickOnlyBtn.textContent = "Pick Only";
       pickOnlyBtn.disabled = state.running || state.watching;
       pickOnlyBtn.addEventListener("click", () => runBatch([subj.courseCode], "pick-only"));
 
       const eyeBtn = document.createElement("button");
       eyeBtn.type = "button";
-      eyeBtn.className = "vtop-btn vtop-btn-watch vtop-btn-mini vtop-single-btn";
+      eyeBtn.className = "vtop-btn vtop-btn-secondary vtop-btn-sm vtop-single-btn";
       eyeBtn.textContent = "Watch";
-      eyeBtn.title = "Load into Keep an Eye On watcher";
+      eyeBtn.title = "Open this course in the Watcher tab";
       eyeBtn.disabled = state.running || state.watching;
       eyeBtn.addEventListener("click", () => {
-        const box = document.getElementById("vtop-watch-box");
-        if (box) box.classList.remove("collapsed");
+        switchTab("watch");
         const sel = document.getElementById("vtop-watch-course");
         if (sel) sel.value = subj.courseCode;
         state.watchConfig.courseCode = subj.courseCode;
         updateWatchNewCourseVisibility();
         persistConfig();
-        document.getElementById("vtop-watch-faculty")?.focus();
+        renderFacultyOptions();
+        fetchFacultiesForWatch();
       });
 
       const stratHint = document.createElement("span");
-      stratHint.style.cssText = "font-size:10px;color:#64748b;";
+      stratHint.className = "vtop-subject-hint";
       stratHint.textContent = isDropPick ? "Drop+Lab" : "Modify";
 
       actions.append(primaryBtn, pickOnlyBtn, eyeBtn, stratHint);
@@ -753,112 +917,139 @@
     hud.innerHTML = `
       <div id="vtop-auto-header">
         <div id="vtop-auto-title">
-          <span>VTOP Add/Drop (${state.studentId})</span>
+          <span class="vtop-brand">Add/Drop</span>
+          <span class="vtop-student">${state.studentId}</span>
           <span id="vtop-auto-badge">Idle</span>
         </div>
         <div class="vtop-hdr-btns">
-          <button type="button" id="vtop-collapse-btn" class="vtop-icon-btn">_</button>
-          <button type="button" id="vtop-hide-btn" class="vtop-icon-btn">×</button>
+          <button type="button" id="vtop-collapse-btn" class="vtop-icon-btn" title="Minimise">–</button>
+          <button type="button" id="vtop-hide-btn" class="vtop-icon-btn" title="Hide (reopen from the toolbar icon)">×</button>
         </div>
       </div>
       <div id="vtop-auto-body">
         <div id="vtop-otp-banner"></div>
-        <div class="vtop-controls-row">
-          <button type="button" id="vtop-run-selected" class="vtop-btn vtop-btn-primary">Run Selected</button>
-          <button type="button" id="vtop-whole-run" class="vtop-btn vtop-btn-whole">Whole Run (All)</button>
-          <button type="button" id="vtop-scan-btn" class="vtop-btn vtop-btn-muted">Scan Table</button>
-          <button type="button" id="vtop-sel-all" class="vtop-btn vtop-btn-muted">All</button>
-          <button type="button" id="vtop-sel-none" class="vtop-btn vtop-btn-muted">None</button>
-          <button type="button" id="vtop-stop-btn" class="vtop-btn vtop-btn-stop" disabled>Stop</button>
-        </div>
-        <div class="vtop-settings">
-          <label>
-            Mode
-            <select id="vtop-opt-mode">
-              <option value="auto">Auto (Lab/Modify)</option>
-              <option value="pick-only">Pick Only</option>
-            </select>
-          </label>
-          <label>
-            Poll (ms)
-            <input type="number" id="vtop-opt-poll" min="100" max="5000" step="50">
-          </label>
-          <label>
-            Max Retries
-            <input type="number" id="vtop-opt-retries" min="1" max="100" step="1">
-          </label>
-          <label>
-            Save Seats .txt
-            <input type="checkbox" id="vtop-opt-savetxt">
-          </label>
-        </div>
-        <div id="vtop-subject-list" class="vtop-subject-list"></div>
-        <div id="vtop-watch-box" class="vtop-watch-box collapsed">
-          <div id="vtop-watch-hdr" class="vtop-watch-hdr">
-            <span>Keep an Eye On (Faculty Watcher)</span>
-            <span id="vtop-watch-toggle">[+]</span>
+        <nav class="vtop-tabs">
+          <button type="button" class="vtop-tab active" data-tab="watch">Watcher</button>
+          <button type="button" class="vtop-tab" data-tab="courses">My Courses</button>
+          <button type="button" class="vtop-tab" data-tab="settings">Settings</button>
+        </nav>
+
+        <section class="vtop-pane active" data-pane="watch">
+          <div class="vtop-row">
+            <label class="vtop-field vtop-grow">
+              <span>Course</span>
+              <select id="vtop-watch-course"></select>
+            </label>
+            <label class="vtop-field vtop-narrow">
+              <span>Slot filter</span>
+              <input type="text" id="vtop-watch-slot" placeholder="Any · e.g. B2">
+            </label>
           </div>
-          <div class="vtop-watch-body">
-            <div class="vtop-watch-grid">
-              <label>
-                Course
-                <select id="vtop-watch-course"></select>
-              </label>
-              <label>
-                Target Faculty (part of name/ID)
-                <input type="text" id="vtop-watch-faculty" placeholder="e.g. PANKAJA or 52866">
-              </label>
-              <label id="vtop-watch-newcode-wrap" class="vtop-watch-hidden">
-                New Course Code
-                <input type="text" id="vtop-watch-newcode" placeholder="e.g. BCSE427L" style="text-transform: uppercase;">
-              </label>
-              <label id="vtop-watch-newcat-wrap" class="vtop-watch-hidden">
-                Category
-                <select id="vtop-watch-newcat">
-                  <option value="DC">Discipline Core (DC)</option>
-                  <option value="SPE">Specialization Elective (SPE)</option>
-                  <option value="OE">Open Elective (OE)</option>
-                  <option value="FCHSSM">FC - HSSM (FCHSSM)</option>
-                  <option value="DLES">DLES</option>
-                  <option value="COMP">Compulsory Course (COMP)</option>
-                  <option value="FCBSM">FC - BSM (FCBSM)</option>
-                  <option value="FCBES">FC - BES (FCBES)</option>
-                  <option value="PI">Projects &amp; Internship (PI)</option>
-                  <option value="NGCR">NGCR</option>
-                  <option value="BC">Bridge Course (BC)</option>
-                  <option value="RR">Re-Registration (RR)</option>
-                  <option value="CBCSMIN">Minor (CBCSMIN)</option>
-                </select>
-              </label>
-              <label>
-                Target Slot (optional)
-                <input type="text" id="vtop-watch-slot" placeholder="Any or B2+TB2">
-              </label>
-              <label>
-                Target Lab Slot (optional)
-                <input type="text" id="vtop-watch-lab" placeholder="Any or L13+L14">
-              </label>
-              <label>
-                Watch Method
-                <select id="vtop-watch-method">
-                  <option value="modify-grab">Modify Peek -> Grab via Modify</option>
-                  <option value="modify-then-drop">Modify Peek -> Drop &amp; Add</option>
-                  <option value="drop-poll">Drop First -> Poll Add Page</option>
-                </select>
-              </label>
-              <label>
-                Check Interval (ms)
-                <input type="number" id="vtop-watch-interval" min="300" max="60000" step="100">
-              </label>
-            </div>
-            <div class="vtop-watch-actions">
-              <button type="button" id="vtop-watch-start" class="vtop-btn vtop-btn-watch vtop-btn-mini">Start Watching</button>
-              <button type="button" id="vtop-watch-stop" class="vtop-btn vtop-btn-stop vtop-btn-mini" disabled>Stop Watch</button>
-              <span id="vtop-watch-status" class="vtop-watch-status">Idle</span>
+          <div class="vtop-row" id="vtop-watch-new-row">
+            <label class="vtop-field vtop-grow">
+              <span>New course code</span>
+              <input type="text" id="vtop-watch-newcode" placeholder="e.g. BCSE427L" style="text-transform: uppercase;">
+            </label>
+            <label class="vtop-field vtop-grow">
+              <span>Category</span>
+              <select id="vtop-watch-newcat">
+                <option value="DC">Discipline Core (DC)</option>
+                <option value="SPE">Specialization Elective (SPE)</option>
+                <option value="OE">Open Elective (OE)</option>
+                <option value="FCHSSM">FC - HSSM (FCHSSM)</option>
+                <option value="DLES">DLES</option>
+                <option value="COMP">Compulsory Course (COMP)</option>
+                <option value="FCBSM">FC - BSM (FCBSM)</option>
+                <option value="FCBES">FC - BES (FCBES)</option>
+                <option value="PI">Projects &amp; Internship (PI)</option>
+                <option value="NGCR">NGCR</option>
+                <option value="BC">Bridge Course (BC)</option>
+                <option value="RR">Re-Registration (RR)</option>
+                <option value="CBCSMIN">Minor (CBCSMIN)</option>
+              </select>
+            </label>
+          </div>
+          <button type="button" id="vtop-watch-fetch" class="vtop-btn vtop-btn-secondary vtop-btn-block">Fetch faculties</button>
+          <div id="vtop-fac-summary" class="vtop-fac-summary"></div>
+          <div id="vtop-fac-list" class="vtop-fac-list"></div>
+          <div class="vtop-row">
+            <button type="button" id="vtop-watch-start" class="vtop-btn vtop-btn-primary vtop-grow">Start watching</button>
+            <button type="button" id="vtop-watch-stop" class="vtop-btn vtop-btn-danger" disabled>Stop</button>
+          </div>
+          <div id="vtop-watch-status" class="vtop-watch-status">Idle</div>
+        </section>
+
+        <section class="vtop-pane" data-pane="courses">
+          <div class="vtop-row vtop-wrap">
+            <button type="button" id="vtop-run-selected" class="vtop-btn vtop-btn-primary">Run selected</button>
+            <button type="button" id="vtop-whole-run" class="vtop-btn vtop-btn-secondary">Run all</button>
+            <button type="button" id="vtop-scan-btn" class="vtop-btn vtop-btn-ghost">Scan table</button>
+            <button type="button" id="vtop-sel-all" class="vtop-btn vtop-btn-ghost">All</button>
+            <button type="button" id="vtop-sel-none" class="vtop-btn vtop-btn-ghost">None</button>
+            <button type="button" id="vtop-stop-btn" class="vtop-btn vtop-btn-danger" disabled>Stop</button>
+          </div>
+          <div id="vtop-subject-list" class="vtop-subject-list"></div>
+        </section>
+
+        <section class="vtop-pane" data-pane="settings">
+          <div class="vtop-group">
+            <div class="vtop-group-title">Watcher</div>
+            <label class="vtop-setting">
+              <span>Method</span>
+              <select id="vtop-watch-method">
+                <option value="modify-grab">Modify (safe: keeps your seat)</option>
+                <option value="modify-then-drop">Peek Modify, then Drop &amp; Add (risky)</option>
+              </select>
+            </label>
+            <label class="vtop-setting">
+              <span>Check every (ms)</span>
+              <input type="number" id="vtop-watch-interval" min="300" max="60000" step="100">
+            </label>
+            <label class="vtop-setting">
+              <span>Keep upgrading to a higher priority</span>
+              <input type="checkbox" id="vtop-watch-upgrade">
+            </label>
+            <label class="vtop-setting">
+              <span>Sound alerts</span>
+              <input type="checkbox" id="vtop-opt-sound">
+            </label>
+            <div class="vtop-setting">
+              <span>Test sounds</span>
+              <span class="vtop-row">
+                <button type="button" class="vtop-btn vtop-btn-ghost vtop-btn-sm" data-sound="change">Change</button>
+                <button type="button" class="vtop-btn vtop-btn-ghost vtop-btn-sm" data-sound="success">Success</button>
+                <button type="button" class="vtop-btn vtop-btn-ghost vtop-btn-sm" data-sound="error">Error</button>
+              </span>
             </div>
           </div>
-        </div>
-        <div id="vtop-auto-log"></div>
+          <div class="vtop-group">
+            <div class="vtop-group-title">My Courses runs</div>
+            <label class="vtop-setting">
+              <span>Mode</span>
+              <select id="vtop-opt-mode">
+                <option value="auto">Auto (Lab / Modify)</option>
+                <option value="pick-only">Pick only</option>
+              </select>
+            </label>
+            <label class="vtop-setting">
+              <span>Retry poll (ms)</span>
+              <input type="number" id="vtop-opt-poll" min="100" max="5000" step="50">
+            </label>
+            <label class="vtop-setting">
+              <span>Max retries</span>
+              <input type="number" id="vtop-opt-retries" min="1" max="100" step="1">
+            </label>
+            <label class="vtop-setting">
+              <span>Save seat reports (.txt)</span>
+              <input type="checkbox" id="vtop-opt-savetxt">
+            </label>
+          </div>
+        </section>
+
+        <details id="vtop-log-wrap" class="vtop-log-wrap" open>
+          <summary>Activity log</summary>
+          <div id="vtop-auto-log"></div>
+        </details>
       </div>
     `;
     document.body.appendChild(hud);
@@ -927,45 +1118,68 @@
     });
 
     // Watcher UI bindings
-    const watchBox = document.getElementById("vtop-watch-box");
-    const watchToggle = document.getElementById("vtop-watch-toggle");
-    document.getElementById("vtop-watch-hdr").addEventListener("click", () => {
-      watchBox.classList.toggle("collapsed");
-      watchToggle.textContent = watchBox.classList.contains("collapsed") ? "[+]" : "[-]";
+    hud.querySelectorAll(".vtop-tab").forEach((tab) => {
+      tab.addEventListener("click", () => switchTab(tab.dataset.tab));
+    });
+
+    // Any click inside the panel unlocks audio for later alerts.
+    hud.addEventListener("pointerdown", ensureAudio, true);
+
+    const soundEl = document.getElementById("vtop-opt-sound");
+    soundEl.checked = state.settings.soundOn !== false;
+    soundEl.addEventListener("change", () => {
+      state.settings.soundOn = soundEl.checked;
+      persistConfig();
+    });
+    hud.querySelectorAll("[data-sound]").forEach((btn) => {
+      btn.addEventListener("click", () => SOUND[btn.dataset.sound](true));
     });
 
     const wCourseEl = document.getElementById("vtop-watch-course");
     const wNewCodeEl = document.getElementById("vtop-watch-newcode");
     const wNewCatEl = document.getElementById("vtop-watch-newcat");
-    const wFacEl = document.getElementById("vtop-watch-faculty");
     const wSlotEl = document.getElementById("vtop-watch-slot");
-    const wLabEl = document.getElementById("vtop-watch-lab");
     const wMethodEl = document.getElementById("vtop-watch-method");
     const wIntEl = document.getElementById("vtop-watch-interval");
+    const wUpgradeEl = document.getElementById("vtop-watch-upgrade");
 
     wNewCodeEl.value = state.watchConfig.newCourseCode || "";
     wNewCatEl.value = state.watchConfig.newCategory || "SPE";
-    wFacEl.value = state.watchConfig.faculty || "";
     wSlotEl.value = state.watchConfig.slot || "";
-    wLabEl.value = state.watchConfig.labSlot || "";
     wMethodEl.value = state.watchConfig.method || "modify-grab";
     wIntEl.value = String(state.watchConfig.intervalMs || 1500);
+    wUpgradeEl.checked = state.watchConfig.keepUpgrading !== false;
 
     const syncWatchCfg = () => {
       state.watchConfig.courseCode = wCourseEl.value;
       state.watchConfig.newCourseCode = normUpper(wNewCodeEl.value);
       state.watchConfig.newCategory = wNewCatEl.value;
-      state.watchConfig.faculty = norm(wFacEl.value);
       state.watchConfig.slot = norm(wSlotEl.value);
-      state.watchConfig.labSlot = norm(wLabEl.value);
       state.watchConfig.method = wMethodEl.value;
       state.watchConfig.intervalMs = Math.max(300, parseInt(wIntEl.value, 10) || 1500);
+      state.watchConfig.keepUpgrading = wUpgradeEl.checked;
       updateWatchNewCourseVisibility();
       persistConfig();
+      renderFacultyOptions();
     };
-    [wCourseEl, wNewCodeEl, wNewCatEl, wFacEl, wSlotEl, wLabEl, wMethodEl, wIntEl].forEach((el) => {
+    [wCourseEl, wNewCodeEl, wNewCatEl, wSlotEl, wMethodEl, wIntEl, wUpgradeEl].forEach((el) => {
       el.addEventListener("change", syncWatchCfg);
       el.addEventListener("input", syncWatchCfg);
+    });
+
+    // Picking a registered course fetches its faculties straight away.
+    wCourseEl.addEventListener("change", () => {
+      if (wCourseEl.value !== "__NEW__") fetchFacultiesForWatch();
+    });
+    wNewCodeEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        syncWatchCfg();
+        fetchFacultiesForWatch();
+      }
+    });
+    document.getElementById("vtop-watch-fetch").addEventListener("click", () => {
+      syncWatchCfg();
+      fetchFacultiesForWatch();
     });
 
     document.getElementById("vtop-watch-start").addEventListener("click", () => {
@@ -973,7 +1187,13 @@
       startWatcher();
     });
     document.getElementById("vtop-watch-stop").addEventListener("click", () => {
-      if (!state.watching) return;
+      state.watchConfig.active = null;
+      persistConfig();
+      updateControlsDisabled();
+      if (!state.watching) {
+        addLog("Auto-resume cancelled.", "warn");
+        return;
+      }
       state.abortRequested = true;
       addLog("Stopping watcher...", "warn");
     });
@@ -1031,6 +1251,8 @@
     });
 
     document.getElementById("vtop-stop-btn").addEventListener("click", () => {
+      state.watchConfig.active = null;
+      persistConfig();
       if (!state.running && !state.watching) return;
       state.abortRequested = true;
       addLog("Stop requested — aborting...", "warn");
@@ -1038,12 +1260,13 @@
 
     renderSubjectList();
     renderWatchCourseOptions();
+    renderFacultyOptions();
     addLog(`Ready for student ${state.studentId}.`, "info");
   }
 
   // ---------- Async Wait & Sync Helpers ----------
   function checkAbort() {
-    if (state.abortRequested) {
+    if (state.abortRequested && !state.critical) {
       const err = new Error("Stopped by user");
       err.isAbort = true;
       throw err;
@@ -1060,7 +1283,7 @@
           reject(e);
         }
       }, ms);
-      if (state.abortRequested) {
+      if (state.abortRequested && !state.critical) {
         clearTimeout(timer);
         const e = new Error("Stopped by user");
         e.isAbort = true;
@@ -1406,6 +1629,11 @@
       labCheck.radio.dispatchEvent(new Event("change", { bubbles: true }));
     }
 
+    await finishRegistration(subject);
+  }
+
+  // Course option (RGR...) + Register/Submit on an already-filled Course Selection form.
+  async function finishRegistration(subject) {
     const courseOptRadios = Array.from(
       getPageWrapper().querySelectorAll('#regForm input[type="radio"][name="CourseOption"]')
     );
@@ -1631,7 +1859,7 @@
     }
     await waitForPageAction(() => modBtn.click(), `Open Modify ${orig.courseCode}`);
     await inspectAndHandleSwal(true);
-    await waitUntil(() => detectScreen() === "modify-edit", 10000, 40, "Modify Slot page");
+    await waitUntil(() => detectScreen() === "modify-edit", 25000, 40, "Modify Slot page");
   }
 
   async function runDropAndPickCycle(subject, includeDelete) {
@@ -1812,217 +2040,824 @@
   }
 
   // ---------- Keep an Eye On (Watcher) ----------
-  function findModifyWatcherMatch(targetFac, targetSlot) {
-    const pw = getPageWrapper();
-    if (!pw) return null;
-    const radios = Array.from(
-      pw.querySelectorAll('input[type="radio"][name="courseOption"]:not(:disabled)')
-    );
-    const facQ = normUpper(targetFac);
-    const slotQ = normUpper(targetSlot);
+  // ---------- Priority Faculty Watcher ----------
+  const MAX_PRIORITY = 5;
 
-    for (const radio of radios) {
-      const tr = radio.closest("tr");
-      const cells = tr ? Array.from(tr.querySelectorAll("td")).map((td) => norm(td.textContent)) : [];
-      const rowSlot = normUpper(cells[0] || "");
-      const rowFaculty = normUpper(cells[2] || "");
-      const rowAll = normUpper(tr?.textContent || radio.value);
+  function slotKey(slot) {
+    return FFCS.splitSlots(slot).sort().join("+");
+  }
 
-      const slotOk = !slotQ || rowSlot === slotQ;
-      const facOk = !facQ || rowFaculty.includes(facQ) || rowAll.includes(facQ);
-      if (slotOk && facOk) {
-        return {
-          radio,
-          slot: cells[0] || "",
-          venue: cells[1] || "",
-          faculty: cells[2] || "",
-          seatsLeft: cells[3] || "",
-        };
+  function sameSlot(a, b) {
+    const ka = slotKey(a);
+    return Boolean(ka) && ka === slotKey(b);
+  }
+
+  function facKey(name) {
+    return normUpper(name).replace(/[^A-Z]/g, "");
+  }
+
+  function facultyMatches(a, b) {
+    const ka = facKey(a);
+    const kb = facKey(b);
+    if (!ka || !kb) return false;
+    return ka === kb || ka.includes(kb) || kb.includes(ka);
+  }
+
+  function optionKey(slot, faculty) {
+    return `${slotKey(slot)}|${facKey(faculty)}`;
+  }
+
+  function courseBase(code) {
+    return normUpper(code).replace(/[A-Z]$/, "");
+  }
+
+  function getWatchCourseCode() {
+    const cfg = state.watchConfig;
+    return cfg.courseCode === "__NEW__" ? normUpper(cfg.newCourseCode) : cfg.courseCode || "";
+  }
+
+  // Slots taken by every registered course except the watched one (and its paired lab/theory).
+  function occupiedSlots(excludeCode) {
+    const base = courseBase(excludeCode);
+    const out = [];
+    const reg = Object.values(state.registeredMap);
+    if (reg.length) {
+      for (const r of reg) {
+        if (courseBase(r.courseCode) !== base) out.push({ code: r.courseCode, slot: r.slot });
       }
+    } else {
+      for (const s of Object.values(state.subjects)) {
+        if (courseBase(s.courseCode) === base) continue;
+        out.push({ code: s.courseCode, slot: s.slot });
+        if (s.labCourseCode && s.labSlot) out.push({ code: s.labCourseCode, slot: s.labSlot });
+      }
+    }
+    return out;
+  }
+
+  // Reads every slot row on the Course Selection or Modify Slot screen.
+  function readSlotRows() {
+    const out = { theory: [], lab: [] };
+    const pw = getPageWrapper();
+    if (!pw) return out;
+    for (const tr of pw.querySelectorAll("tr")) {
+      const cells = tr.querySelectorAll("td");
+      if (cells.length < 4) continue;
+      const slot = norm(cells[0].textContent);
+      if (!FFCS.isSlotString(slot)) continue;
+      const radio = tr.querySelector('input[type="radio"]');
+      const row = {
+        slot,
+        venue: norm(cells[1].textContent),
+        faculty: norm(cells[2].textContent),
+        seats: norm(cells[3].textContent) || (radio && !radio.disabled ? "Available" : "Full"),
+        radio,
+        open: Boolean(radio && !radio.disabled),
+        current: Boolean(radio && radio.checked),
+        erpId: radio ? radio.getAttribute("data-parameter2") || "" : "",
+        classId: radio ? radio.getAttribute("data-parameter4") || radio.value.replace(/^GEN\//i, "") : "",
+      };
+      (FFCS.isLabSlot(slot) ? out.lab : out.theory).push(row);
+    }
+    return out;
+  }
+
+  // Clicks a radio and waits for any AJAX it fires (e.g. VTOP loading the matching lab slots).
+  async function clickAndSettle(radio, label) {
+    const before = state.pageRenderSeq;
+    radio.click();
+    await sleep(160);
+    if (isAjaxBusy() || state.pageRenderSeq !== before) {
+      await waitUntil(() => !isAjaxBusy(), 15000, 40, label);
+      await sleep(140);
+    }
+    return inspectAndHandleSwal(false);
+  }
+
+  function labSectionPresent() {
+    const pw = getPageWrapper();
+    if (!pw) return false;
+    const flag = pw.querySelector("#labSlotVal");
+    if (flag) return String(flag.value) === "1";
+    return (
+      readSlotRows().lab.length > 0 ||
+      Boolean(
+        pw.querySelector(
+          '#regForm input[name="courseType"][value="LO"], #regForm input[name="courseType"][value="ELA"], #regForm input[name="courseType"][value="EOP"]'
+        )
+      )
+    );
+  }
+
+  function slotFilterPasses(filter, slot) {
+    const want = FFCS.splitSlots(filter);
+    if (!want.length) return true;
+    const have = FFCS.splitSlots(slot);
+    return want.every((t) => have.includes(t));
+  }
+
+  function labKeySet(labs) {
+    return labs.map((l) => optionKey(l.slot, l.faculty)).sort().join(",");
+  }
+
+  // On the open selection screen: list every theory faculty and, by clicking each open
+  // theory option (read-only, never submitted), the lab slots VTOP offers with it.
+  async function collectFacultyOptions(slotFilter) {
+    const first = readSlotRows();
+    const staticLabs = first.lab;
+    const staticSig = labKeySet(staticLabs);
+    const options = first.theory.map((r) => ({
+      key: optionKey(r.slot, r.faculty),
+      slot: r.slot,
+      venue: r.venue,
+      faculty: r.faculty,
+      erpId: r.erpId,
+      seats: r.seats,
+      open: r.open,
+      current: r.current,
+      labs: [],
+      labsLoaded: false,
+      note: "",
+    }));
+
+    for (const opt of options) {
+      checkAbort();
+      if (!slotFilterPasses(slotFilter, opt.slot)) continue;
+
+      let labs = staticLabs;
+      let fromClick = false;
+      if (opt.open) {
+        const live = readSlotRows().theory.find((r) => r.open && optionKey(r.slot, r.faculty) === opt.key);
+        if (live) {
+          setWatchStatus(`Loading labs: ${opt.faculty} (${opt.slot})...`);
+          const sw = await clickAndSettle(live.radio, `lab slots for ${opt.slot}`);
+          if (sw && sw.isError) opt.note = sw.text;
+          labs = readSlotRows().lab;
+          fromClick = labKeySet(labs) !== staticSig;
+        }
+      }
+
+      const own = labs.filter((l) => facultyMatches(l.faculty, opt.faculty));
+      const chosen = own.length ? own : fromClick ? labs : [];
+      opt.labs = chosen.map((l) => ({
+        slot: l.slot,
+        venue: l.venue,
+        faculty: l.faculty,
+        seats: l.seats,
+        open: l.open,
+      }));
+      opt.labsLoaded = opt.open || chosen.length > 0;
+    }
+    return options;
+  }
+
+  async function fetchFacultiesForWatch() {
+    if (state.running || state.watching) {
+      addLog("Busy — stop the current run/watch before fetching faculties.", "warn");
+      return;
+    }
+    const cfg = state.watchConfig;
+    const code = getWatchCourseCode();
+    if (!code) {
+      addLog("Pick a course (or type a New Course Code) first.", "warn");
+      return;
+    }
+
+    state.running = true;
+    state.abortRequested = false;
+    updateControlsDisabled();
+    setBadge("Fetching", "running");
+    setWatchStatus(`Fetching faculties for ${code}...`);
+    addLog(`Fetching faculties + lab slots for ${code}...`, "info");
+
+    try {
+      await navigateToModifyTable();
+      const reg = state.registeredMap[code];
+      if (reg) {
+        await openModifyScreenForCourse({ courseCode: code, courseId: reg.courseId });
+      } else {
+        const cat = cfg.courseCode === "__NEW__" ? cfg.newCategory : state.subjects[code]?.categoryValue;
+        if (!cat) throw new Error(`Category unknown for ${code}`);
+        await navigateToHomepage();
+        await selectCategoryAndProceed(cat);
+        await openCourseSelection({ courseCode: code, courseId: "", categoryValue: cat });
+      }
+
+      const options = await collectFacultyOptions(cfg.slot);
+      cfg.fetched[code] = { at: Date.now(), source: reg ? "modify" : "add", options };
+      persistConfig();
+      const withLabs = options.filter((o) => o.labs.length).length;
+      addLog(
+        `Found ${options.length} faculty option(s) for ${code}` + (withLabs ? ` (${withLabs} with lab slots).` : "."),
+        options.length ? "ok" : "warn"
+      );
+      setWatchStatus(`Fetched ${options.length} option(s) for ${code}`);
+    } catch (err) {
+      if (err.isAbort) {
+        addLog("Faculty fetch stopped.", "warn");
+        setWatchStatus("Fetch stopped");
+      } else {
+        addLog(`Faculty fetch failed: ${err.message}`, "err");
+        setWatchStatus(`Fetch failed: ${err.message}`);
+      }
+    } finally {
+      state.running = false;
+      state.abortRequested = false;
+      try {
+        await navigateToModifyTable(true);
+      } catch (_) {}
+      setBadge("Idle", "");
+      updateControlsDisabled();
+      renderSubjectList();
+      renderFacultyOptions();
+    }
+  }
+
+  function getPriorityMap(code) {
+    const all = state.watchConfig.priorities;
+    if (!all[code]) all[code] = {};
+    return all[code];
+  }
+
+  function getLabPrefs(code) {
+    const all = state.watchConfig.labPrefs;
+    if (!all[code]) all[code] = {};
+    return all[code];
+  }
+
+  function getForcedMap(code) {
+    const all = state.watchConfig.forced || (state.watchConfig.forced = {});
+    if (!all[code]) all[code] = {};
+    return all[code];
+  }
+
+  function getOrderedPriorities(code) {
+    const pm = state.watchConfig.priorities[code] || {};
+    const prefs = state.watchConfig.labPrefs[code] || {};
+    const forced = (state.watchConfig.forced || {})[code] || {};
+    const out = [];
+    for (let r = 1; r <= MAX_PRIORITY; r++) {
+      if (pm[r]) {
+        out.push({ rank: r, ...pm[r], labPref: prefs[pm[r].key] || "", forced: Boolean(forced[pm[r].key]) });
+      }
+    }
+    return out;
+  }
+
+  // Clash info for one fetched option against the current timetable.
+  function analyseOption(opt, occupied) {
+    const theory = FFCS.findClashes(opt.slot, occupied);
+    const labOcc = occupied.concat([{ code: "this theory", slot: opt.slot }]);
+    const labs = opt.labs.map((lab) => ({ lab, clashes: FFCS.findClashes(lab.slot, labOcc) }));
+    const allLabsClash = labs.length > 0 && labs.every((l) => l.clashes.length > 0);
+    return { theory, labs, allLabsClash, clashes: theory.length > 0 || allLabsClash };
+  }
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function renderFacultyOptions() {
+    const box = document.getElementById("vtop-fac-list");
+    const summary = document.getElementById("vtop-fac-summary");
+    if (!box || !summary) return;
+    box.innerHTML = "";
+
+    const code = getWatchCourseCode();
+    const data = code ? state.watchConfig.fetched[code] : null;
+    const queue = code ? getOrderedPriorities(code) : [];
+    summary.textContent = queue.length
+      ? "Queue: " +
+        queue
+          .map((q) => `P${q.rank} ${q.faculty} (${q.slot}${q.labPref ? " / " + q.labPref : ""})`)
+          .join("  →  ")
+      : "No priorities yet — pick P1…P5 on the faculties below.";
+
+    if (!data) {
+      box.appendChild(
+        el("div", "vtop-fac-empty", code ? `Click "Fetch Faculties" to load ${code}.` : "Pick a course above.")
+      );
+      return;
+    }
+
+    const occupied = occupiedSlots(code);
+    const pm = getPriorityMap(code);
+    const prefs = getLabPrefs(code);
+    const rankOfKey = {};
+    for (const [r, v] of Object.entries(pm)) if (v) rankOfKey[v.key] = Number(r);
+    const busy = state.running || state.watching;
+    const courseHasLabs = data.options.some((o) => o.labs.length);
+
+    const shown = data.options.filter((o) => slotFilterPasses(state.watchConfig.slot, o.slot));
+    if (!shown.length) {
+      box.appendChild(el("div", "vtop-fac-empty", "No faculty matches the slot filter."));
+    }
+
+    for (const opt of shown) {
+      const info = analyseOption(opt, occupied);
+      const forcedMap = getForcedMap(code);
+      const isForced = Boolean(forcedMap[opt.key]);
+      const locked = info.clashes && !isForced;
+      const rank = rankOfKey[opt.key] || 0;
+
+      const row = el("div", "vtop-fac-row");
+      if (info.clashes) row.classList.add("clash");
+      if (opt.current) row.classList.add("current");
+      if (rank) row.classList.add("queued");
+
+      // line 1: priority · name · seats
+      const head = el("div", "vtop-fac-head");
+      const sel = el("select", "vtop-fac-prio");
+      sel.disabled = busy;
+      sel.title = locked ? "Clashes with your timetable — tick Force to allow" : "Priority";
+      sel.appendChild(new Option("—", ""));
+      for (let r = 1; r <= MAX_PRIORITY; r++) {
+        const o = new Option(`P${r}`, String(r));
+        o.disabled = locked;
+        sel.appendChild(o);
+      }
+      sel.value = rank ? String(rank) : "";
+      sel.addEventListener("change", () => {
+        for (const r of Object.keys(pm)) if (pm[r] && pm[r].key === opt.key) delete pm[r];
+        const v = Number(sel.value);
+        if (v) pm[v] = { key: opt.key, slot: opt.slot, faculty: opt.faculty, erpId: opt.erpId };
+        persistConfig();
+        renderFacultyOptions();
+      });
+
+      const name = el("span", "vtop-fac-name", opt.faculty || "(no name)");
+      name.title = opt.faculty || "";
+      const seats = el(
+        "span",
+        "vtop-fac-seats " + (opt.current ? "cur" : opt.open ? "open" : "full"),
+        opt.current ? "Current" : opt.open ? `${opt.seats} left` : "Full"
+      );
+      head.append(sel, name, seats);
+      row.appendChild(head);
+
+      // line 2: theory slot + session
+      const session = FFCS.sessionOf(opt.slot);
+      const meta = el("div", "vtop-fac-meta");
+      meta.append(el("span", "vtop-fac-slot", opt.slot), el("span", "vtop-fac-session", session));
+      if (opt.venue) meta.append(el("span", "vtop-fac-venue", opt.venue));
+      row.appendChild(meta);
+
+      // line 3: labs
+      if (info.labs.length) {
+        const chips = el("div", "vtop-fac-labs");
+        for (const { lab, clashes } of info.labs) {
+          const chip = el(
+            "span",
+            "vtop-lab-chip " + (clashes.length ? "clash" : lab.open ? "ok" : "full"),
+            `${lab.slot}${lab.open ? "" : " · full"}`
+          );
+          chip.title = clashes.length ? `Clashes with ${FFCS.formatClashes(clashes)}` : `${FFCS.sessionOf(lab.slot)} lab · ${lab.seats}`;
+          if (clashes.length) chip.append(el("span", "vtop-chip-why", ` (${FFCS.formatClashes(clashes)})`));
+          chips.appendChild(chip);
+        }
+        row.appendChild(chips);
+
+        if (rank) {
+          const labSel = el("select", "vtop-fac-labsel");
+          labSel.disabled = busy;
+          labSel.appendChild(new Option("Lab: any free, non-clashing", ""));
+          for (const { lab, clashes } of info.labs) {
+            const o = new Option(`Lab: only ${lab.slot}${clashes.length ? " (clashes)" : ""}`, lab.slot);
+            o.disabled = clashes.length > 0 && !isForced;
+            labSel.appendChild(o);
+          }
+          labSel.value = prefs[opt.key] || "";
+          labSel.addEventListener("change", () => {
+            if (labSel.value) prefs[opt.key] = labSel.value;
+            else delete prefs[opt.key];
+            persistConfig();
+            renderFacultyOptions();
+          });
+          row.appendChild(labSel);
+        }
+      } else if (courseHasLabs && !opt.labsLoaded) {
+        row.appendChild(el("div", "vtop-fac-note", "Labs hidden while theory is full — a free lab is picked when it opens."));
+      }
+
+      // clash warning + force toggle
+      if (info.clashes) {
+        const warn = el("div", "vtop-fac-clash");
+        const why = info.theory.length
+          ? `Theory clashes with ${FFCS.formatClashes(info.theory)}`
+          : "Every lab slot clashes with your timetable";
+        warn.append(el("span", "", `⚠ ${why}`));
+        const force = el("label", "vtop-force");
+        const cb = el("input");
+        cb.type = "checkbox";
+        cb.checked = isForced;
+        cb.disabled = busy;
+        cb.addEventListener("change", () => {
+          if (cb.checked) forcedMap[opt.key] = true;
+          else {
+            delete forcedMap[opt.key];
+            for (const r of Object.keys(pm)) if (pm[r] && pm[r].key === opt.key) delete pm[r];
+          }
+          persistConfig();
+          renderFacultyOptions();
+        });
+        force.append(cb, document.createTextNode(" Force add"));
+        warn.append(force);
+        row.appendChild(warn);
+      }
+      if (opt.note) row.appendChild(el("div", "vtop-fac-note", `VTOP: ${opt.note}`));
+
+      box.appendChild(row);
+    }
+  }
+
+  // Rank (1..5) of the current registration in the queue; Infinity if registered
+  // outside the queue; null if not registered.
+  function rankOfRegistration(code, queue) {
+    const reg = state.registeredMap[code];
+    if (!reg) return null;
+    const hit = queue.find(
+      (q) =>
+        sameSlot(q.slot, reg.slot) &&
+        (facultyMatches(q.faculty, reg.facultyName) ||
+          (q.erpId && reg.erpId && normUpper(q.erpId) === normUpper(reg.erpId)))
+    );
+    return hit ? hit.rank : Infinity;
+  }
+
+  function pickLabFor(prio, theorySlot, theoryFaculty, occupied) {
+    const labs = readSlotRows().lab.filter((l) => l.open && !l.current);
+    const own = labs.filter((l) => facultyMatches(l.faculty, theoryFaculty));
+    const pool = own.length ? own : labs;
+    if (prio.labPref) {
+      return pool.find((l) => sameSlot(l.slot, prio.labPref)) || null;
+    }
+    const occ = occupied.concat([{ code: "theory", slot: theorySlot }]);
+    const free = pool.find((l) => !FFCS.findClashes(l.slot, occ).length);
+    if (free) return free;
+    // Force-added options may take a clashing lab when nothing else is open.
+    return prio.forced ? pool[0] || null : null;
+  }
+
+  // Looks for the best open priority ranked above `belowRank` on the current screen and
+  // fills its theory + lab radios (does not submit). Returns { prio, row, lab } or null.
+  function prioTag(prio) {
+    return prio.fallback ? "OLD SEAT" : `P${prio.rank}`;
+  }
+
+  async function tryFillPriority(queue, belowRank, occupied) {
+    for (const prio of queue) {
+      if (prio.rank >= belowRank) break;
+      checkAbort();
+      const row = readSlotRows().theory.find(
+        (r) => r.open && !r.current && sameSlot(r.slot, prio.slot) && facultyMatches(r.faculty, prio.faculty)
+      );
+      if (!row) continue;
+
+      const clash = FFCS.findClashes(row.slot, occupied);
+      if (clash.length && !prio.forced) {
+        addLog(`${prioTag(prio)} ${row.faculty} is open but clashes (${FFCS.formatClashes(clash)}) — skipped.`, "warn");
+        continue;
+      }
+      if (clash.length) {
+        addLog(`${prioTag(prio)} clashes (${FFCS.formatClashes(clash)}) but was force-added — trying anyway.`, "warn");
+      }
+
+      addLog(`${prioTag(prio)} OPEN: ${row.faculty} (${row.slot}, ${row.seats})`, "ok");
+      const sw = await clickAndSettle(row.radio, `${prioTag(prio)} theory`);
+      if (sw && sw.isError) continue;
+
+      let lab = null;
+      if (labSectionPresent()) {
+        lab = pickLabFor(prio, row.slot, row.faculty, occupied);
+        if (!lab) {
+          addLog(
+            `${prioTag(prio)}: theory open but no free non-clashing lab${prio.labPref ? " in " + prio.labPref : ""} — trying next.`,
+            "warn"
+          );
+          continue;
+        }
+        lab.radio.checked = true;
+        lab.radio.dispatchEvent(new Event("click", { bubbles: true }));
+        lab.radio.dispatchEvent(new Event("change", { bubbles: true }));
+        addLog(`${prioTag(prio)}: lab ${lab.slot} (${lab.seats})`, "info");
+      }
+      return { prio, row, lab };
     }
     return null;
   }
+
+  function describeHolding(rank) {
+    if (rank === null) return "not registered";
+    if (rank === Infinity) return "holding a seat outside the queue";
+    return `holding P${rank}`;
+  }
+
+  // Remembers the last seat list seen by the watcher so any change can beep.
+  const seatWatch = { code: "", source: "", map: null };
+
+  function noteSeatChanges(code, source) {
+    const rows = readSlotRows();
+    const map = new Map();
+    for (const r of rows.theory) map.set(`${r.slot} · ${r.faculty}`, r.open ? r.seats : "Full");
+    for (const r of rows.lab) map.set(`Lab ${r.slot} · ${r.faculty}`, r.open ? r.seats : "Full");
+
+    const prev = seatWatch.code === code && seatWatch.source === source ? seatWatch.map : null;
+    seatWatch.code = code;
+    seatWatch.source = source;
+    seatWatch.map = map;
+    if (!prev) return;
+
+    const changes = [];
+    for (const [k, v] of map) {
+      const old = prev.get(k);
+      if (old === undefined) changes.push(`${k}: new (${v})`);
+      else if (old !== v) changes.push(`${k}: ${old} → ${v}`);
+    }
+    for (const k of prev.keys()) if (!map.has(k)) changes.push(`${k}: gone`);
+    if (!changes.length) return;
+
+    SOUND.change();
+    addLog(
+      `Seat change: ${changes.slice(0, 4).join(" | ")}${changes.length > 4 ? ` (+${changes.length - 4} more)` : ""}`,
+      "warn"
+    );
+
+    // Keep the faculty list on screen in sync with what VTOP shows now.
+    const data = state.watchConfig.fetched[code];
+    if (data) {
+      for (const opt of data.options) {
+        const r = rows.theory.find((x) => optionKey(x.slot, x.faculty) === opt.key);
+        if (r) {
+          opt.seats = r.seats;
+          opt.open = r.open;
+          opt.current = r.current;
+        }
+      }
+      persistConfig();
+      renderFacultyOptions();
+    }
+  }
+
+  function looksLoggedOut() {
+    return (
+      !getPageWrapper() ||
+      !/AddDrop/i.test(location.pathname) ||
+      Boolean(document.querySelector('input[type="password"]'))
+    );
+  }
+
+  const MAX_CONSECUTIVE_ERRORS = 6;
 
   async function startWatcher() {
     if (state.running || state.watching) return;
 
     const cfg = state.watchConfig;
-    const isNewCourse = cfg.courseCode === "__NEW__";
-    let subj = null;
-
-    if (isNewCourse) {
-      const newCode = normUpper(cfg.newCourseCode);
-      if (!newCode) {
-        addLog("Enter New Course Code (e.g. BCSE427L) to watch.", "warn");
-        return;
-      }
-      if (!cfg.newCategory) {
-        addLog("Select Category for the new course.", "warn");
-        return;
-      }
-      const catEntry = CATEGORY_MAP.find((c) => c.value === cfg.newCategory);
-      subj = {
-        courseCode: newCode,
-        title: newCode,
-        categoryValue: cfg.newCategory,
-        categoryLabel: catEntry ? catEntry.label : cfg.newCategory,
-        courseOption: "RGR",
-        courseId: "",
-        classId: "",
-        slot: "",
-        erpId: "",
-        facultyName: "",
-        labCourseCode: "",
-        labCourseId: "",
-        labClassId: "",
-        labSlot: "",
-        hasDeleteBtn: true,
-        strategy: "drop-pick",
-      };
-    } else {
-      subj = state.subjects[cfg.courseCode];
-      if (!subj) {
-        addLog("Pick a course in Keep an Eye On (or choose + New / Unregistered Course).", "warn");
-        return;
-      }
-      if (!cfg.faculty && !cfg.slot) {
-        addLog("Enter Target Faculty or Target Slot to watch for.", "warn");
-        return;
-      }
+    const code = getWatchCourseCode();
+    if (!code) {
+      addLog("Pick a course (or type a New Course Code) to watch.", "warn");
+      return;
+    }
+    const queue = getOrderedPriorities(code);
+    if (!queue.length) {
+      addLog(`Set at least one priority (P1–P5) for ${code} — fetch faculties first.`, "warn");
+      return;
     }
 
     state.watching = true;
     state.abortRequested = false;
-    state.activeCourseCode = subj.courseCode;
+    state.activeCourseCode = code;
+    cfg.active = { code, startedAt: Date.now() }; // lets the watcher resume after a page reload
+    persistConfig();
+    seatWatch.map = null;
     updateControlsDisabled();
     setBadge("Watching", "otp");
     renderSubjectList();
+    renderFacultyOptions();
 
     const intervalMs = Math.max(300, cfg.intervalMs || 1500);
-    const desired = {
-      ...subj,
-      classId: "",
-      erpId: "",
-      facultyName: cfg.faculty || "",
-      slot: cfg.slot || "",
-      labClassId: "",
-      labSlot: cfg.labSlot || "",
-    };
-
-    const effectiveMethod = isNewCourse ? "new-add-poll" : cfg.method;
+    const method = cfg.method;
     addLog(
-      `Watcher started [${effectiveMethod}] for ${subj.courseCode} -> Faculty="${cfg.faculty || "Any"}", Slot="${cfg.slot || "Any"}" every ${intervalMs}ms`,
+      `Watching ${code} [${method}]: ` +
+        queue
+          .map((q) => `P${q.rank} ${q.faculty} (${q.slot}${q.labPref ? " / " + q.labPref : ""})${q.forced ? " [forced]" : ""}`)
+          .join(", "),
       "info"
     );
 
+    let checkCount = 0;
+    let onAddPage = false;
+    let consecutiveErrors = 0;
+    let keepActive = false; // true when we stop because of logout, so a reload can resume
+    const ts = () => new Date().toLocaleTimeString("en-GB", { hour12: false });
+
+    const openAddPage = async (catValue) => {
+      await navigateToHomepage();
+      await selectCategoryAndProceed(catValue);
+      await openCourseSelection({ courseCode: code, courseId: "", categoryValue: catValue });
+    };
+
+    const reportGrab = (before) => {
+      const got = rankOfRegistration(code, queue);
+      const reg = state.registeredMap[code];
+      if (got !== null && got !== before && reg) {
+        addLog(`GOT ${got === Infinity ? "a seat" : "P" + got}: ${code} -> ${reg.slot} / ${reg.facultyName}`, "ok");
+        state.runStatus[code] = "done";
+        SOUND.success();
+        seatWatch.map = null;
+      }
+    };
+
     try {
-      if (isNewCourse || cfg.method === "drop-poll") {
-        // For existing courses in drop-poll, drop first if registered; for new courses, go straight to Add flow
-        if (!isNewCourse) {
-          await navigateToModifyTable();
-          if (state.registeredMap[subj.courseCode]) {
-            await deleteCourseAndHandleConfirm(subj);
-          }
+      await navigateToModifyTable();
+      const catValue =
+        state.registeredMap[code]?.categoryValue ||
+        state.subjects[code]?.categoryValue ||
+        (cfg.courseCode === "__NEW__" ? cfg.newCategory : "");
+
+      // Your current seat (theory + paired lab), kept as a fallback before any drop.
+      const captureFallback = () => {
+        const reg = state.registeredMap[code];
+        if (!reg) return null;
+        const lab = Object.values(state.registeredMap).find(
+          (r) => r.courseCode !== code && courseBase(r.courseCode) === courseBase(code)
+        );
+        return {
+          rank: 99,
+          key: optionKey(reg.slot, reg.facultyName),
+          slot: reg.slot,
+          faculty: reg.facultyName,
+          erpId: reg.erpId,
+          labPref: lab ? lab.slot : "",
+          forced: true,
+          fallback: true,
+        };
+      };
+
+      // Re-register the saved old seat right away (used when the new seat could not be taken).
+      const restoreOldSeat = async () => {
+        const fb = cfg.active && cfg.active.fallback;
+        if (!fb || state.registeredMap[code]) return;
+        addLog(`FAIL-SAFE: re-registering old seat ${fb.faculty} (${fb.slot}${fb.labPref ? " / " + fb.labPref : ""})...`, "warn");
+        try {
+          await openAddPage(catValue);
+          const back = await tryFillPriority([fb], Infinity, occupiedSlots(code));
+          if (back) await finishRegistration({ courseCode: code, courseOption: "RGR" });
+        } catch (e) {
+          addLog(`Old seat restore attempt failed: ${e.message}`, "err");
         }
+        await navigateToModifyTable();
+        if (state.registeredMap[code]) {
+          addLog(`FAIL-SAFE OK: back on ${state.registeredMap[code].facultyName} (${state.registeredMap[code].slot}).`, "warn");
+          SOUND.change();
+        } else {
+          addLog(`FAIL-SAFE: old seat not available right now — will keep trying it (and your priorities) on the Add page.`, "err");
+          SOUND.error();
+        }
+      };
 
-        await navigateToHomepage();
-        await selectCategoryAndProceed(subj.categoryValue);
-        await openCourseSelection(subj);
+      while (true) {
+        checkAbort();
+        checkCount++;
+        try {
+          const occupied = occupiedSlots(code);
+          const rank = rankOfRegistration(code, queue);
+          if (rank !== null && cfg.active && cfg.active.fallback) {
+            cfg.active.fallback = null; // registered again: fallback no longer needed
+            persistConfig();
+          }
+          const fallback = rank === null && cfg.active ? cfg.active.fallback : null;
 
-        let checkCount = 0;
-        while (true) {
-          checkAbort();
-          checkCount++;
-          const snap = scrapeCourseSelectionSeats();
-          exportCourseSeatsTxt(
-            subj,
-            isNewCourse ? "Watcher (New Course Add Page)" : "Watcher (Add Page)",
-            snap.theory,
-            snap.lab,
-            true
-          );
-
-          const matchRadio = findTheoryRadio(desired);
-          if (matchRadio) {
-            setWatchStatus(`Check #${checkCount}: FOUND! Grabbing...`);
-            addLog(`Watcher HIT (#${checkCount}) on ${subj.courseCode}! Picking now...`, "ok");
-            await selectTheoryLabAndRegister(desired, true);
-            await navigateToModifyTable(isNewCourse);
-            const verified = state.registeredMap[subj.courseCode];
-            if (!verified) {
-              throw new Error(`Post-check failed: ${subj.courseCode} not in registered table`);
-            }
-            state.runStatus[subj.courseCode] = "done";
-            addLog(
-              `WATCHER GRABBED: ${subj.courseCode} -> ${verified.slot} / ${verified.facultyName}`,
-              "ok"
-            );
-            setWatchStatus(`Grabbed: ${verified.slot} / ${verified.facultyName}`);
+          if (rank === 1) {
+            addLog(`${code}: holding P1 — watcher done.`, "ok");
+            setWatchStatus("Holding P1 — done!");
+            break;
+          }
+          if (rank !== null && rank !== Infinity && !cfg.keepUpgrading) {
+            addLog(`${code}: holding P${rank}; "Keep upgrading" is off — stopping.`, "ok");
+            setWatchStatus(`Holding P${rank} — stopped`);
             break;
           }
 
-          setWatchStatus(`Check #${checkCount}: Full (${new Date().toLocaleTimeString("en-GB", { hour12: false })})`);
-          await sleep(intervalMs);
-          const backBtn = getPageWrapper()?.querySelector('button[onclick*="goBack"]');
-          if (!backBtn) {
-            await navigateToHomepage();
-            await selectCategoryAndProceed(subj.categoryValue);
-          } else {
-            await waitForPageAction(() => backBtn.click(), "Watcher Go Back");
-          }
-          await openCourseSelection(subj);
-        }
-      } else {
-        // modify-grab or modify-then-drop (Modify Peek — keeps current seat while polling!)
-        let checkCount = 0;
-        while (true) {
-          checkAbort();
-          checkCount++;
-          await openModifyScreenForCourse(subj);
-          const modRows = scrapeModifySlotSeats();
-          exportCourseSeatsTxt(subj, "Watcher (Modify Peek)", modRows, [], true);
+          if (rank === null) {
+            // Not registered: poll the Add (Course Selection) page.
+            if (!catValue) {
+              const e = new Error(`Category unknown for ${code}`);
+              e.fatal = true;
+              throw e;
+            }
+            if (!onAddPage) {
+              await openAddPage(catValue);
+              onAddPage = true;
+            }
+            noteSeatChanges(code, "add");
+            const snap = scrapeCourseSelectionSeats();
+            exportCourseSeatsTxt({ courseCode: code, categoryValue: catValue }, "Priority Watcher (Add Page)", snap.theory, snap.lab, true);
 
-          const match = findModifyWatcherMatch(cfg.faculty, cfg.slot);
-          const isAlreadyOurs = Boolean(match && match.radio.checked);
-
-          if (match && !isAlreadyOurs) {
-            setWatchStatus(`Check #${checkCount}: OPEN (${match.seatsLeft})! Grabbing...`);
-            addLog(
-              `Watcher HIT (#${checkCount}): ${match.slot} | ${match.faculty} (${match.seatsLeft} left)!`,
-              "ok"
-            );
-
-            if (cfg.method === "modify-grab") {
-              match.radio.checked = true;
-              match.radio.dispatchEvent(new Event("click", { bubbles: true }));
-              match.radio.dispatchEvent(new Event("change", { bubbles: true }));
-              await submitModifySlotForm(`Watcher Modify ${subj.courseCode}`, cfg.labSlot, cfg.faculty);
-            } else {
+            const addQueue = fallback ? queue.concat([fallback]) : queue;
+            const hit = await tryFillPriority(addQueue, Infinity, occupied);
+            if (hit) {
+              setWatchStatus(`Registering ${prioTag(hit.prio)}...`);
+              try {
+                await finishRegistration({ courseCode: code, courseOption: "RGR" });
+              } catch (e) {
+                if (e.isAbort) throw e;
+                addLog(`${prioTag(hit.prio)} registration failed: ${e.message}`, "err");
+              }
+              onAddPage = false;
               await navigateToModifyTable();
-              await runDropAndPickCycle(desired, true);
+              if (!state.registeredMap[code] && fallback && !hit.prio.fallback) await restoreOldSeat();
+              reportGrab(null);
+              consecutiveErrors = 0;
+              continue;
             }
 
-            await navigateToModifyTable();
-            const verified = state.registeredMap[subj.courseCode];
-            if (verified) {
-              state.runStatus[subj.courseCode] = "done";
+            setWatchStatus(`#${checkCount} · no priority open yet · ${ts()}`);
+            consecutiveErrors = 0;
+            await sleep(intervalMs);
+            const backBtn = getPageWrapper()?.querySelector('button[onclick*="goBack"]');
+            if (backBtn) {
+              await waitForPageAction(() => backBtn.click(), "Watcher Go Back");
+              await openCourseSelection({ courseCode: code, courseId: "", categoryValue: catValue });
+            } else {
+              onAddPage = false;
+            }
+            continue;
+          }
+
+          // Registered: peek the Modify screen for anything ranked above the current seat.
+          onAddPage = false;
+          const reg = state.registeredMap[code];
+          await openModifyScreenForCourse({ courseCode: code, courseId: reg.courseId });
+          noteSeatChanges(code, "modify");
+          exportCourseSeatsTxt({ courseCode: code, categoryValue: catValue }, "Priority Watcher (Modify Peek)", scrapeModifySlotSeats(), [], true);
+
+          const hit = await tryFillPriority(queue, rank, occupied);
+          if (hit) {
+            if (method === "modify-then-drop") {
+              cfg.active.fallback = captureFallback();
+              persistConfig();
               addLog(
-                `WATCHER GRABBED: ${subj.courseCode} -> ${verified.slot} / ${verified.facultyName}`,
-                "ok"
+                `Saved old seat as fail-safe: ${cfg.active.fallback.faculty} (${cfg.active.fallback.slot}${cfg.active.fallback.labPref ? " / " + cfg.active.fallback.labPref : ""}).`,
+                "info"
               );
-              setWatchStatus(`Grabbed: ${verified.slot} / ${verified.facultyName}`);
+              addLog(`Dropping ${code} to take P${hit.prio.rank} via Add page...`, "warn");
+              state.critical = true; // Stop waits until we hold a seat again
+              try {
+                await navigateToModifyTable();
+                await deleteCourseAndHandleConfirm({ ...(state.subjects[code] || {}), ...state.registeredMap[code] });
+                try {
+                  await openAddPage(catValue);
+                  const addHit = await tryFillPriority([hit.prio], Infinity, occupied);
+                  if (addHit) await finishRegistration({ courseCode: code, courseOption: "RGR" });
+                  else addLog(`P${hit.prio.rank} vanished after drop.`, "err");
+                } catch (e) {
+                  addLog(`P${hit.prio.rank} registration failed after drop: ${e.message}`, "err");
+                }
+                await navigateToModifyTable();
+                if (!state.registeredMap[code]) await restoreOldSeat();
+              } finally {
+                state.critical = false;
+              }
+            } else {
+              setWatchStatus(`Switching to P${hit.prio.rank} via Modify...`);
+              try {
+                await submitModifySlotForm(`Priority P${hit.prio.rank} ${code}`, hit.lab ? hit.lab.slot : "", hit.row.faculty);
+              } catch (e) {
+                if (e.isAbort) throw e;
+                addLog(`P${hit.prio.rank} Modify update failed: ${e.message}`, "err");
+              }
             }
-            break;
+            await navigateToModifyTable();
+            reportGrab(rank);
+            consecutiveErrors = 0;
+            continue;
           }
 
-          if (isAlreadyOurs) {
-            addLog(`Watcher stopped: ${match.faculty} (${match.slot}) is already your registered slot.`, "ok");
-            setWatchStatus("Already registered in target!");
-            break;
-          }
-
-          setWatchStatus(`Check #${checkCount}: Full (${new Date().toLocaleTimeString("en-GB", { hour12: false })})`);
+          const watchingRange = rank === Infinity ? "all priorities" : `P1–P${rank - 1}`;
+          setWatchStatus(`#${checkCount} · ${describeHolding(rank)} · watching ${watchingRange} · ${ts()}`);
+          consecutiveErrors = 0;
           await sleep(intervalMs);
+        } catch (err) {
+          if (err.isAbort || err.fatal) throw err;
+          if (looksLoggedOut()) {
+            keepActive = true;
+            const e = new Error("VTOP session ended — log in again; the watcher resumes on the Add/Drop page.");
+            throw e;
+          }
+          consecutiveErrors++;
+          if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) throw err;
+          const backoff = Math.min(20000, intervalMs * 2 ** consecutiveErrors);
+          addLog(
+            `Check failed (${consecutiveErrors}/${MAX_CONSECUTIVE_ERRORS}): ${err.message} — retrying in ${Math.round(backoff / 1000)}s`,
+            "warn"
+          );
+          setWatchStatus(`Retrying after error (${consecutiveErrors}/${MAX_CONSECUTIVE_ERRORS})...`);
+          onAddPage = false;
+          seatWatch.map = null;
+          await sleep(backoff);
         }
       }
 
@@ -2036,17 +2871,41 @@
         setBadge("Error", "error");
         setWatchStatus(`Error: ${err.message}`);
         addLog(`Watcher error: ${err.message}`, "err");
+        SOUND.error();
       }
     } finally {
       state.watching = false;
       state.abortRequested = false;
       state.activeCourseCode = null;
+      if (!keepActive) {
+        cfg.active = null;
+        persistConfig();
+      }
       if (detectScreen() === "modify-table") {
         scanRegisteredTable(true);
       }
       updateControlsDisabled();
       renderSubjectList();
+      renderFacultyOptions();
     }
+  }
+
+  // If the page reloaded (or VTOP logged out and you logged back in) while a watcher
+  // was running in the last 12 hours, start it again automatically.
+  function maybeResumeWatcher() {
+    const active = state.watchConfig.active;
+    if (!active || !active.code) return;
+    if (Date.now() - (active.startedAt || 0) > 12 * 60 * 60 * 1000) {
+      state.watchConfig.active = null;
+      persistConfig();
+      return;
+    }
+    if (getWatchCourseCode() !== active.code || !getOrderedPriorities(active.code).length) return;
+    addLog(`Page reloaded — resuming watcher for ${active.code} in 3s (click Stop to cancel).`, "warn");
+    updateControlsDisabled();
+    setTimeout(() => {
+      if (!state.running && !state.watching && state.watchConfig.active) startWatcher();
+    }, 3000);
   }
 
   // ---------- Observers & Message Listeners ----------
@@ -2091,4 +2950,5 @@
   if (detectScreen() === "modify-table") {
     scanRegisteredTable(true);
   }
+  maybeResumeWatcher();
 })();
